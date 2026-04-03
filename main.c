@@ -51,16 +51,9 @@ static bool take_arg(char *arg) {
 }
 
 static void add_default_include_paths(char *argv0) {
-  // We expect that chibicc-specific include files are installed
-  // to ./include relative to argv[0].
+  // Include files live in ./include relative to the compiler binary.
   strarray_push(&include_paths, format("%s/include", dirname(strdup(argv0))));
 
-  // Add standard include paths.
-  strarray_push(&include_paths, "/usr/local/include");
-  strarray_push(&include_paths, "/usr/include/x86_64-linux-gnu");
-  strarray_push(&include_paths, "/usr/include");
-
-  // Keep a copy of the standard include paths for -MMD option.
   for (int i = 0; i < include_paths.len; i++)
     strarray_push(&std_include_paths, include_paths.data[i]);
 }
@@ -734,10 +727,8 @@ int main(int argc, char **argv) {
     char *output;
     if (opt_o)
       output = opt_o;
-    else if (opt_S)
-      output = replace_extn(input, ".s");
     else
-      output = replace_extn(input, ".o");
+      output = replace_extn(input, ".asm");
 
     FileType type = get_file_type(input);
 
@@ -762,26 +753,8 @@ int main(int argc, char **argv) {
       continue;
     }
 
-    // Compile
-    if (opt_S) {
-      run_cc1(argc, argv, input, output);
-      continue;
-    }
-
-    // Compile and assemble
-    if (opt_c) {
-      char *tmp = create_tmpfile();
-      run_cc1(argc, argv, input, tmp);
-      assemble(tmp, output);
-      continue;
-    }
-
-    // Compile, assemble and link
-    char *tmp1 = create_tmpfile();
-    char *tmp2 = create_tmpfile();
-    run_cc1(argc, argv, input, tmp1);
-    assemble(tmp1, tmp2);
-    strarray_push(&ld_args, tmp2);
+    // Compile to Virt16 assembly (always; no assemble or link step)
+    run_cc1(argc, argv, input, output);
     continue;
   }
 
