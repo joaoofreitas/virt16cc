@@ -144,6 +144,7 @@ struct Obj {
   bool is_tentative;
   bool is_tls;
   char *init_data;
+  bool init_data_is_words; // init_data stores uint16_t per element (Virt16 word values)
   Relocation *rel;
 
   // Function

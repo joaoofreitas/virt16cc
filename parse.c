@@ -1402,7 +1402,7 @@ static uint64_t read_buf(char *buf, int sz) {
 
 static void write_buf(char *buf, uint64_t val, int sz) {
   if (sz == 1)
-    *buf = val;
+    *(uint16_t *)buf = (uint16_t)val; // preserve full 16-bit Virt16 word
   else if (sz == 2)
     *(uint16_t *)buf = val;
   else if (sz == 4)
@@ -1417,8 +1417,9 @@ static Relocation *
 write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int offset) {
   if (ty->kind == TY_ARRAY) {
     int sz = ty->base->size;
+    int step = (sz == 1) ? 2 : sz; // sz==1 means Virt16 word; 2 bytes per element in init_data
     for (int i = 0; i < ty->array_len; i++)
-      cur = write_gvar_data(cur, init->children[i], ty->base, buf, offset + sz * i);
+      cur = write_gvar_data(cur, init->children[i], ty->base, buf, offset + step * i);
     return cur;
   }
 
@@ -1487,9 +1488,11 @@ static void gvar_initializer(Token **rest, Token *tok, Obj *var) {
   Initializer *init = initializer(rest, tok, var->ty, &var->ty);
 
   Relocation head = {};
-  char *buf = calloc(1, var->ty->size);
+  // Allocate 2 bytes per element so write_buf can store full 16-bit Virt16 words.
+  char *buf = calloc(2, var->ty->size);
   write_gvar_data(&head, init, var->ty, buf, 0);
   var->init_data = buf;
+  var->init_data_is_words = true;
   var->rel = head.next;
 }
 

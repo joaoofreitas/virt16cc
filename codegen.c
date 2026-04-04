@@ -8,11 +8,16 @@
 //   R13-R15   : scratch temporaries (caller-clobbered)
 //   SP        : stack pointer
 //
+// Args 0–3 are passed in R0–R3. Args 4+ are passed on the stack (caller-cleanup).
+// The caller pushes extra args in reverse order (argN first) before the CALL so that
+// after CALL+prologue they appear at positive offsets above the frame:
+//
 // Stack frame layout (offsets relative to R12 after prologue):
-//   memory[R12 + 1]  : return address (pushed by CALL)
-//   memory[R12 + 0]  : saved caller R12 (pushed by PUSH R12)
-//   memory[R12 - 1]  : first local (var->offset = -1)
-//   memory[R12 - 2]  : second local (var->offset = -2)
+//   memory[R12 + 2 + k] : stack arg (ARG_REG_MAX + k), k = 0, 1, ...
+//   memory[R12 + 1]     : return address (pushed by CALL)
+//   memory[R12 + 0]     : saved caller R12 (pushed by PUSH R12)
+//   memory[R12 - 1]     : first local (var->offset = -1)
+//   memory[R12 - 2]     : second local (var->offset = -2)
 //   ...
 //   SP = R12 - stack_size
 
@@ -66,14 +71,22 @@ static void pop(const char *reg) {
 }
 
 // Register a global variable and return its assigned memory address.
+//
+// Variables named __place_XXXX__suffix are placed at fixed address 0xXXXX
+// (hex digits after "__place_"). This lets C code in headers control placement,
+// e.g. static int __place_3100__font[384] = {...} lands at 0x3100.
 static int register_global(Obj *var) {
     for (GlobalVar *g = globals_head; g; g = g->next)
         if (g->obj == var)
             return g->addr;
     GlobalVar *g = calloc(1, sizeof(GlobalVar));
     g->obj = var;
-    g->addr = next_global_addr;
-    next_global_addr += var->ty->size > 0 ? var->ty->size : 1;
+    if (var->name && strncmp(var->name, "__place_", 8) == 0) {
+        g->addr = (int)strtol(var->name + 8, NULL, 16);
+    } else {
+        g->addr = next_global_addr;
+        next_global_addr += var->ty->size > 0 ? var->ty->size : 1;
+    }
     g->next = globals_head;
     globals_head = g;
     return g->addr;
@@ -305,22 +318,45 @@ static void gen_expr(Node *node) {
         if (node->lhs->kind != ND_VAR)
             error_tok(node->tok, "indirect function calls not supported");
 
+        // Collect args into an array so we can index them freely.
         int nargs = 0;
         for (Node *arg = node->args; arg; arg = arg->next)
             nargs++;
-        if (nargs > ARG_REG_MAX)
-            error_tok(node->tok, "more than %d arguments not supported", ARG_REG_MAX);
+        Node **args = calloc(nargs, sizeof(Node *));
+        int idx = 0;
+        for (Node *arg = node->args; arg; arg = arg->next)
+            args[idx++] = arg;
 
-        // Evaluate each argument left-to-right and push onto the stack.
-        for (Node *arg = node->args; arg; arg = arg->next) {
-            gen_expr(arg);
+        int reg_args   = nargs < ARG_REG_MAX ? nargs : ARG_REG_MAX;
+        int stack_args = nargs - reg_args;
+
+        // Push stack args in REVERSE order (argN first) so that after CALL+prologue,
+        // arg[ARG_REG_MAX] lands at memory[R12+2], arg[ARG_REG_MAX+1] at R12+3, etc.
+        for (int i = nargs - 1; i >= ARG_REG_MAX; i--) {
+            gen_expr(args[i]);
             push();
         }
-        // Pop into arg registers in reverse order so R0 = first arg.
-        for (int i = nargs - 1; i >= 0; i--)
+
+        // Push register args left-to-right on top of the stack args.
+        for (int i = 0; i < reg_args; i++) {
+            gen_expr(args[i]);
+            push();
+        }
+
+        // Pop register args into R0..R(reg_args-1) in reverse so R0 = first arg.
+        for (int i = reg_args - 1; i >= 0; i--)
             pop(argregs[i]);
 
         println("    CALL .cc_%s", node->lhs->var->name);
+
+        // Caller cleans up the stack args after the call. Uses R13 (scratch).
+        if (stack_args > 0) {
+            println("    LOAD R13, #%d", stack_args);
+            println("    ADD SP, SP, R13");
+            depth -= stack_args;
+        }
+
+        free(args);
         return;
     }
 
@@ -332,6 +368,19 @@ static void gen_expr(Node *node) {
     case ND_EXCH:
         error_tok(node->tok, "atomic operations not supported");
         return;
+
+    case ND_MEMZERO: {
+        // ND_MEMZERO appears in expression context via ND_COMMA from lvar_initializer.
+        int abs_off = -(node->var->offset);
+        for (int i = 0; i < node->var->ty->size; i++) {
+            int word_off = abs_off - i;
+            println("    LOAD R13, #%d", word_off);
+            println("    SUB R14, R12, R13");
+            println("    LOAD R13, #0");
+            println("    STORE R14, R13");
+        }
+        return;
+    }
 
     default:
         break;
@@ -633,15 +682,24 @@ static void emit_function(Obj *fn) {
         println("    SUB SP, SP, R13");
     }
 
-    // Copy parameter values from arg registers to their stack slots.
+    // Copy parameter values into their local stack slots.
+    // Params 0..ARG_REG_MAX-1 arrive in R0..R3.
+    // Params ARG_REG_MAX+ arrive on the stack: memory[R12 + 2 + (i - ARG_REG_MAX)].
+    // R12+0 = saved R12, R12+1 = return address, R12+2 = first stack param.
     int i = 0;
     for (Obj *var = fn->params; var; var = var->next) {
-        if (i >= ARG_REG_MAX)
-            error_tok(fn->tok, "more than %d parameters not supported", ARG_REG_MAX);
         int abs_off = -(var->offset);
         println("    LOAD R13, #%d", abs_off);
-        println("    SUB R13, R12, R13");
-        println("    STORE R13, %s", argregs[i]);
+        println("    SUB R13, R12, R13");   // R13 = address of local stack slot
+        if (i < ARG_REG_MAX) {
+            println("    STORE R13, %s", argregs[i]);
+        } else {
+            int frame_off = 2 + (i - ARG_REG_MAX);
+            println("    LOAD R14, #%d", frame_off);
+            println("    ADD R14, R12, R14");   // R14 = R12 + frame_off
+            println("    LOAD R14, R14");       // R14 = memory[R14] = stack arg value
+            println("    STORE R13, R14");      // write to local slot
+        }
         i++;
     }
 
@@ -699,11 +757,13 @@ static void emit_data(Obj *prog) {
         // Emit each initialised word as a 16-bit value.
         fprintf(output_file, ".PLACE 0x%04X [\n", addr);
         for (int i = 0; i < var->ty->size; i++) {
-            unsigned char byte = (unsigned char)var->init_data[i];
+            unsigned int word = var->init_data_is_words
+                ? ((uint16_t *)var->init_data)[i]
+                : (unsigned char)var->init_data[i];
             if (i < var->ty->size - 1)
-                fprintf(output_file, "0x%04X,\n", (unsigned)byte);
+                fprintf(output_file, "0x%04X,\n", word);
             else
-                fprintf(output_file, "0x%04X\n", (unsigned)byte);
+                fprintf(output_file, "0x%04X\n", word);
         }
         fprintf(output_file, "]\n");
     }
