@@ -215,13 +215,6 @@ static Node *new_num(int64_t val, Token *tok) {
   return node;
 }
 
-static Node *new_long(int64_t val, Token *tok) {
-  Node *node = new_node(ND_NUM, tok);
-  node->val = val;
-  node->ty = ty_long;
-  return node;
-}
-
 static Node *new_ulong(long val, Token *tok) {
   Node *node = new_node(ND_NUM, tok);
   node->val = val;
@@ -1403,9 +1396,11 @@ static uint64_t read_buf(char *buf, int sz) {
 static void write_buf(char *buf, uint64_t val, int sz) {
   if (sz == 1)
     *(uint16_t *)buf = (uint16_t)val; // preserve full 16-bit Virt16 word
-  else if (sz == 2)
-    *(uint16_t *)buf = val;
-  else if (sz == 4)
+  else if (sz == 2) {
+    // 32-bit long: store lo word then hi word (each 2 bytes in the init_data buffer).
+    *(uint16_t *)buf = (uint16_t)(val & 0xFFFF);
+    *(uint16_t *)(buf + 2) = (uint16_t)((val >> 16) & 0xFFFF);
+  } else if (sz == 4)
     *(uint32_t *)buf = val;
   else if (sz == 8)
     *(uint64_t *)buf = val;
@@ -1417,7 +1412,7 @@ static Relocation *
 write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int offset) {
   if (ty->kind == TY_ARRAY) {
     int sz = ty->base->size;
-    int step = (sz == 1) ? 2 : sz; // sz==1 means Virt16 word; 2 bytes per element in init_data
+    int step = sz * 2; // 2 bytes per Virt16 word in init_data buffer (sz=1→2, sz=2→4)
     for (int i = 0; i < ty->array_len; i++)
       cur = write_gvar_data(cur, init->children[i], ty->base, buf, offset + step * i);
     return cur;
@@ -2374,8 +2369,10 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
     return new_binary(ND_ADD, lhs, rhs, tok);
   }
 
-  // ptr + num
-  rhs = new_binary(ND_MUL, rhs, new_long(lhs->ty->base->size, tok), tok);
+  // ptr + num: scale index by element size (16-bit int, not long — pointers are 16-bit on Virt16).
+  // Skip the multiply entirely when element size is 1 (the common case).
+  if (lhs->ty->base->size != 1)
+    rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
   return new_binary(ND_ADD, lhs, rhs, tok);
 }
 
@@ -2397,9 +2394,10 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
     return node;
   }
 
-  // ptr - num
+  // ptr - num: scale index by element size (16-bit, skip multiply when size is 1).
   if (lhs->ty->base && is_integer(rhs->ty)) {
-    rhs = new_binary(ND_MUL, rhs, new_long(lhs->ty->base->size, tok), tok);
+    if (lhs->ty->base->size != 1)
+      rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
     add_type(rhs);
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
     node->ty = lhs->ty;

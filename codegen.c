@@ -60,6 +60,10 @@ int align_to(int n, int align) {
     return (n + align - 1) / align * align;
 }
 
+static bool is_long_ty(Type *ty) {
+    return ty && ty->kind == TY_LONG;
+}
+
 static void push(void) {
     println("    PUSH R0");
     depth++;
@@ -68,6 +72,20 @@ static void push(void) {
 static void pop(const char *reg) {
     println("    POP %s", reg);
     depth--;
+}
+
+// Push a 32-bit value (R0=lo, R1=hi) onto the stack. Lo ends up on top.
+static void push32(void) {
+    println("    PUSH R1");  // hi first (deeper)
+    println("    PUSH R0");  // lo on top
+    depth += 2;
+}
+
+// Pop a 32-bit value: lo from top into `lo`, hi from below into `hi`.
+static void pop32(const char *lo, const char *hi) {
+    println("    POP %s", lo);
+    println("    POP %s", hi);
+    depth -= 2;
 }
 
 // Register a global variable and return its assigned memory address.
@@ -147,7 +165,7 @@ static void gen_addr(Node *node) {
     error_tok(node->tok, "not an lvalue");
 }
 
-// Load the value at the address held in R0 into R0.
+// Load the value at the address held in R0 into R0 (or R0:R1 for 32-bit long).
 static void load(Type *ty) {
     switch (ty->kind) {
     case TY_ARRAY:
@@ -157,14 +175,30 @@ static void load(Type *ty) {
     case TY_VLA:
         // Aggregates: keep address in R0 rather than dereferencing.
         return;
+    case TY_LONG:
+        // 32-bit: R0=addr → R0=lo_word (at addr), R1=hi_word (at addr+1).
+        println("    LOAD R13, #1");
+        println("    ADD R13, R0, R13");  // R13 = addr + 1
+        println("    LOAD R1, R13");      // R1 = hi word
+        println("    LOAD R0, R0");       // R0 = lo word
+        return;
     default:
         println("    LOAD R0, R0");
         return;
     }
 }
 
-// Store R0 into the address on the top of the stack. Pops the address.
+// Store R0 (or R0:R1 for 32-bit long) into the address on the top of the stack. Pops the address.
 static void store(Type *ty) {
+    if (ty->kind == TY_LONG) {
+        // 32-bit store: R0=lo, R1=hi. Pop dest addr into R2.
+        pop("R2");
+        println("    STORE R2, R0");      // mem[dest] = lo
+        println("    LOAD R13, #1");
+        println("    ADD R13, R2, R13");  // R13 = dest + 1
+        println("    STORE R13, R1");     // mem[dest+1] = hi
+        return;
+    }
     pop("R1");
     switch (ty->kind) {
     case TY_STRUCT:
@@ -200,8 +234,12 @@ static void gen_expr(Node *node) {
 
     case ND_NEG:
         gen_expr(node->lhs);
-        println("    LOAD R13, #0x0000");
-        println("    SUB R0, R13, R0");
+        if (is_long_ty(node->ty)) {
+            println("    CALL .rt_neg32");
+        } else {
+            println("    LOAD R13, #0x0000");
+            println("    SUB R0, R13, R0");
+        }
         return;
 
     case ND_VAR:
@@ -240,13 +278,33 @@ static void gen_expr(Node *node) {
         gen_expr(node->lhs);
         if (node->ty->kind == TY_BOOL) {
             int c = count();
+            // For a long source, OR the hi word into lo to check non-zero.
+            if (is_long_ty(node->lhs->ty))
+                println("    OR R0, R0, R1");
             println("    LOAD R13, #0x0000");
             println("    CMP R0, R13");
             println("    LOAD R0, #0");
             println("    JE .Lcast_false_%d", c);
             println("    LOAD R0, #1");
             println(".Lcast_false_%d:", c);
+        } else if (is_long_ty(node->ty) && !is_long_ty(node->lhs->ty)) {
+            // Widen 16-bit value in R0 to 32-bit R0:R1.
+            int c = count();
+            if (node->ty->is_unsigned || node->lhs->ty->is_unsigned) {
+                println("    LOAD R1, #0");  // zero-extend
+            } else {
+                // Sign-extend: if R0 >= 0x8000, R1=0xFFFF, else R1=0.
+                println("    LOAD R1, #0");
+                println("    LOAD R13, #32768");
+                println("    CMP R0, R13");
+                println("    JL .Lsext32_%d", c);  // R0 < 32768: positive
+                println("    LOAD R1, #0xFFFF");
+                println(".Lsext32_%d:", c);
+            }
+        } else if (!is_long_ty(node->ty) && is_long_ty(node->lhs->ty)) {
+            // Truncate 32-bit R0:R1 to 16-bit R0 — R1 discarded, R0 is already lo word.
         }
+        // long→long or same-size casts: no extra work needed.
         return;
 
     case ND_NOT: {
@@ -264,6 +322,8 @@ static void gen_expr(Node *node) {
     case ND_BITNOT:
         gen_expr(node->lhs);
         println("    NOT R0, R0");
+        if (is_long_ty(node->ty))
+            println("    NOT R1, R1");
         return;
 
     case ND_LOGAND: {
@@ -318,45 +378,75 @@ static void gen_expr(Node *node) {
         if (node->lhs->kind != ND_VAR)
             error_tok(node->tok, "indirect function calls not supported");
 
-        // Collect args into an array so we can index them freely.
+        // Collect args, compute per-arg slot sizes (long=2, others=1) and starts.
         int nargs = 0;
-        for (Node *arg = node->args; arg; arg = arg->next)
-            nargs++;
-        Node **args = calloc(nargs, sizeof(Node *));
-        int idx = 0;
-        for (Node *arg = node->args; arg; arg = arg->next)
-            args[idx++] = arg;
+        for (Node *arg = node->args; arg; arg = arg->next) nargs++;
+        Node **args     = calloc(nargs, sizeof(Node *));
+        int  *ns        = calloc(nargs, sizeof(int));   // slot count per arg
+        int  *ss        = calloc(nargs, sizeof(int));   // slot start per arg
+        int ai = 0, cur = 0;
+        for (Node *arg = node->args; arg; arg = arg->next) {
+            args[ai] = arg;
+            ns[ai]   = is_long_ty(arg->ty) ? 2 : 1;
+            ss[ai]   = cur;
+            cur += ns[ai];
+            ai++;
+        }
+        int total_slots = cur;
 
-        int reg_args   = nargs < ARG_REG_MAX ? nargs : ARG_REG_MAX;
-        int stack_args = nargs - reg_args;
+        // reg_slots: largest prefix of args (by slot count) that fits in ARG_REG_MAX.
+        // Never split a long arg across the reg/stack boundary.
+        int reg_slots = 0;
+        for (int i = 0; i < nargs; i++) {
+            if (reg_slots + ns[i] <= ARG_REG_MAX)
+                reg_slots += ns[i];
+            else
+                break;
+        }
+        int stack_slots = total_slots - reg_slots;
 
-        // Push stack args in REVERSE order (argN first) so that after CALL+prologue,
-        // arg[ARG_REG_MAX] lands at memory[R12+2], arg[ARG_REG_MAX+1] at R12+3, etc.
-        for (int i = nargs - 1; i >= ARG_REG_MAX; i--) {
+        // Push stack args in REVERSE order (highest-slotted arg first → lands deepest).
+        // For a long stack arg: push HI (slot s+1) first, then LO (slot s), so LO ends
+        // up at the lower R12+k offset (closer to CALL's return addr) as required.
+        for (int i = nargs - 1; i >= 0; i--) {
+            if (ss[i] < reg_slots) break;  // reached reg args; done
             gen_expr(args[i]);
-            push();
+            if (ns[i] == 2) {
+                println("    PUSH R1");  // hi first (goes deeper)
+                push();                  // lo second (closer to CALL)
+            } else {
+                push();
+            }
         }
 
-        // Push register args left-to-right on top of the stack args.
-        for (int i = 0; i < reg_args; i++) {
+        // Push register args in ORDER (lowest-slotted first → ends up deepest on stack).
+        // For a long reg arg: push LO (slot s) first, then HI (slot s+1), so HI is on
+        // top and pops into argregs[s+1] in the reverse-pop pass.
+        for (int i = 0; i < nargs; i++) {
+            if (ss[i] >= reg_slots) break;  // reached stack args
             gen_expr(args[i]);
-            push();
+            if (ns[i] == 2) {
+                push();                  // lo first (deeper)
+                println("    PUSH R1");  // hi on top
+                depth++;
+            } else {
+                push();
+            }
         }
 
-        // Pop register args into R0..R(reg_args-1) in reverse so R0 = first arg.
-        for (int i = reg_args - 1; i >= 0; i--)
-            pop(argregs[i]);
+        // Pop register slots into R0..R(reg_slots-1) in reverse (top → lowest index).
+        for (int s = reg_slots - 1; s >= 0; s--)
+            pop(argregs[s]);
 
         println("    CALL .cc_%s", node->lhs->var->name);
 
-        // Caller cleans up the stack args after the call. Uses R13 (scratch).
-        if (stack_args > 0) {
-            println("    LOAD R13, #%d", stack_args);
+        if (stack_slots > 0) {
+            println("    LOAD R13, #%d", stack_slots);
             println("    ADD SP, SP, R13");
-            depth -= stack_args;
+            depth -= stack_slots;
         }
 
-        free(args);
+        free(args); free(ns); free(ss);
         return;
     }
 
@@ -386,80 +476,159 @@ static void gen_expr(Node *node) {
         break;
     }
 
-    // Binary operations: evaluate lhs then rhs; R1 = lhs, R0 = rhs.
-    gen_expr(node->lhs);
-    push();
-    gen_expr(node->rhs);
-    pop("R1");
+    bool op_is_long = is_long_ty(node->lhs->ty);
+
+    if (op_is_long) {
+        // 32-bit binary op: lhs→R0:R1, push both; rhs→R0:R1; pop lhs into R2:R3.
+        // After: R0=rhs_lo, R1=rhs_hi, R2=lhs_lo, R3=lhs_hi.
+        gen_expr(node->lhs);
+        push32();
+        gen_expr(node->rhs);
+        pop32("R2", "R3");
+    } else {
+        // 16-bit binary op: lhs→R0, push; rhs→R0; pop lhs into R1.
+        gen_expr(node->lhs);
+        push();
+        gen_expr(node->rhs);
+        pop("R1");
+    }
 
     switch (node->kind) {
     case ND_ADD:
-        println("    ADD R0, R1, R0");
+        if (op_is_long)
+            println("    CALL .rt_add32");
+        else
+            println("    ADD R0, R1, R0");
         return;
     case ND_SUB:
-        println("    SUB R0, R1, R0");
+        if (op_is_long)
+            println("    CALL .rt_sub32");
+        else
+            println("    SUB R0, R1, R0");
         return;
     case ND_MUL:
-        println("    CALL .rt_mul16");
+        if (op_is_long)
+            println("    CALL .rt_mul32");
+        else
+            println("    CALL .rt_mul16");
         return;
     case ND_DIV:
-        println("    CALL .rt_udiv16");
+        if (op_is_long)
+            println("    CALL .rt_udiv32");
+        else
+            println("    CALL .rt_udiv16");
         return;
     case ND_MOD:
-        println("    CALL .rt_umod16");
+        if (op_is_long)
+            println("    CALL .rt_umod32");
+        else
+            println("    CALL .rt_umod16");
         return;
     case ND_BITAND:
-        println("    AND R0, R1, R0");
+        if (op_is_long)
+            println("    AND R1, R3, R1");
+        println("    AND R0, R%s, R0", op_is_long ? "2" : "1");
         return;
     case ND_BITOR:
-        println("    OR R0, R1, R0");
+        if (op_is_long)
+            println("    OR R1, R3, R1");
+        println("    OR R0, R%s, R0", op_is_long ? "2" : "1");
         return;
     case ND_BITXOR:
-        println("    XOR R0, R1, R0");
+        if (op_is_long)
+            println("    XOR R1, R3, R1");
+        println("    XOR R0, R%s, R0", op_is_long ? "2" : "1");
         return;
     case ND_SHL:
-        println("    SHL R0, R1, R0");
+        if (op_is_long)
+            println("    CALL .rt_shl32");  // R2:R3 shifted left by R0 → R0:R1
+        else
+            println("    SHL R0, R1, R0");
         return;
     case ND_SHR:
-        println("    SHR R0, R1, R0");
+        if (op_is_long) {
+            if (node->lhs->ty->is_unsigned)
+                println("    CALL .rt_shr32");
+            else
+                println("    CALL .rt_sar32");
+        } else {
+            if (node->lhs->ty->is_unsigned)
+                println("    SHR R0, R1, R0");
+            else
+                println("    CALL .rt_sar16");
+        }
         return;
     case ND_EQ: {
         int c = count();
-        println("    CMP R1, R0");
-        println("    LOAD R0, #0");
-        println("    JNE .Lcmp_end_%d", c);
-        println("    LOAD R0, #1");
+        if (op_is_long) {
+            // Equal if both lo and hi match.
+            println("    CMP R2, R0");
+            println("    JNE .Lcmp_ne_%d", c);
+            println("    CMP R3, R1");
+            println("    LOAD R0, #1");
+            println("    JE .Lcmp_end_%d", c);
+            println(".Lcmp_ne_%d:", c);
+            println("    LOAD R0, #0");
+        } else {
+            println("    CMP R1, R0");
+            println("    LOAD R0, #0");
+            println("    JNE .Lcmp_end_%d", c);
+            println("    LOAD R0, #1");
+        }
         println(".Lcmp_end_%d:", c);
         return;
     }
     case ND_NE: {
         int c = count();
-        println("    CMP R1, R0");
-        println("    LOAD R0, #1");
-        println("    JNE .Lcmp_end_%d", c);
-        println("    LOAD R0, #0");
+        if (op_is_long) {
+            println("    CMP R2, R0");
+            println("    JNE .Lcmp_ne_%d", c);
+            println("    CMP R3, R1");
+            println("    LOAD R0, #0");
+            println("    JE .Lcmp_end_%d", c);
+            println(".Lcmp_ne_%d:", c);
+            println("    LOAD R0, #1");
+        } else {
+            println("    CMP R1, R0");
+            println("    LOAD R0, #1");
+            println("    JNE .Lcmp_end_%d", c);
+            println("    LOAD R0, #0");
+        }
         println(".Lcmp_end_%d:", c);
         return;
     }
     case ND_LT: {
-        // R1 < R0?  After CMP R1, R0: JL fires if l flag (R1 < R0).
-        int c = count();
-        println("    CMP R1, R0");
-        println("    LOAD R0, #1");
-        println("    JL .Lcmp_end_%d", c);
-        println("    LOAD R0, #0");
-        println(".Lcmp_end_%d:", c);
+        if (op_is_long) {
+            if (node->lhs->ty->is_unsigned)
+                println("    CALL .rt_ucmp32_lt");  // R2:R3 < R0:R1? → R0
+            else
+                println("    CALL .rt_scmp32_lt");
+        } else {
+            // 16-bit: R1 < R0? JL fires when R1 < R0 (unsigned CMP).
+            int c = count();
+            println("    CMP R1, R0");
+            println("    LOAD R0, #1");
+            println("    JL .Lcmp_end_%d", c);
+            println("    LOAD R0, #0");
+            println(".Lcmp_end_%d:", c);
+        }
         return;
     }
     case ND_LE: {
-        // R1 <= R0: true when l or e flag set.
-        int c = count();
-        println("    CMP R1, R0");
-        println("    LOAD R0, #1");
-        println("    JL .Lcmp_end_%d", c);
-        println("    JE .Lcmp_end_%d", c);
-        println("    LOAD R0, #0");
-        println(".Lcmp_end_%d:", c);
+        if (op_is_long) {
+            if (node->lhs->ty->is_unsigned)
+                println("    CALL .rt_ucmp32_le");
+            else
+                println("    CALL .rt_scmp32_le");
+        } else {
+            int c = count();
+            println("    CMP R1, R0");
+            println("    LOAD R0, #1");
+            println("    JL .Lcmp_end_%d", c);
+            println("    JE .Lcmp_end_%d", c);
+            println("    LOAD R0, #0");
+            println(".Lcmp_end_%d:", c);
+        }
         return;
     }
     default:
@@ -664,6 +833,360 @@ static void emit_runtime_routines(void) {
     println("    MOV R0, R1");
     println("    RET");
     println("");
+
+    // Signed arithmetic right shift: R1 >> R0 → R0. Clobbers R2, R3, R13, R14.
+    println(".rt_sar16:");
+    println("    LOAD R13, #32768");
+    println("    AND R13, R1, R13");
+    println("    MOV R3, R0");
+    println("    SHR R0, R1, R0");
+    println("    LOAD R14, #0");
+    println("    CMP R13, R14");
+    println("    JE .rt_sar16_done");
+    println("    LOAD R2, #16");
+    println("    SUB R2, R2, R3");
+    println("    LOAD R14, #0xFFFF");
+    println("    SHL R14, R14, R2");
+    println("    OR R0, R0, R14");
+    println(".rt_sar16_done:");
+    println("    RET");
+    println("");
+
+    // ── 32-bit runtime routines ───────────────────────────────────────────────
+    // Convention: R2=lhs_lo, R3=lhs_hi, R0=rhs_lo, R1=rhs_hi → result R0:R1.
+    // Unary ops (neg32) take R0:R1 and return R0:R1.
+    // Clobbers: R13, R14, R15 (scratch); R4-R8 for longer routines.
+
+    // Negate: -(R0:R1) → R0:R1.
+    println(".rt_neg32:");
+    println("    NOT R0, R0");
+    println("    NOT R1, R1");
+    println("    LOAD R13, #1");
+    println("    ADD R0, R0, R13");   // ~lo + 1
+    println("    LOAD R13, #0");
+    println("    CMP R0, R13");       // if lo==0, carry propagates into hi
+    println("    JNE .rt_neg32_done");
+    println("    INC R1");
+    println(".rt_neg32_done:");
+    println("    RET");
+    println("");
+
+    // Add: R2:R3 + R0:R1 → R0:R1.
+    println(".rt_add32:");
+    println("    ADD R0, R2, R0");    // lo = lhs_lo + rhs_lo
+    println("    ADD R1, R3, R1");    // hi = lhs_hi + rhs_hi (no carry yet)
+    println("    CMP R0, R2");        // carry if lo_result < lhs_lo (unsigned)
+    println("    JG .rt_add32_done");
+    println("    JE .rt_add32_done");
+    println("    INC R1");            // propagate carry
+    println(".rt_add32_done:");
+    println("    RET");
+    println("");
+
+    // Subtract: R2:R3 - R0:R1 → R0:R1.
+    println(".rt_sub32:");
+    println("    MOV R13, R0");       // save rhs_lo for borrow check
+    println("    SUB R0, R2, R0");    // lo = lhs_lo - rhs_lo
+    println("    SUB R1, R3, R1");    // hi = lhs_hi - rhs_hi
+    println("    CMP R2, R13");       // borrow if lhs_lo < rhs_lo (unsigned)
+    println("    JG .rt_sub32_done");
+    println("    JE .rt_sub32_done");
+    println("    DEC R1");
+    println(".rt_sub32_done:");
+    println("    RET");
+    println("");
+
+    // Multiply: R2:R3 * R0:R1 → R0:R1. Shift-and-add, 32 iterations.
+    // Uses R4:R5=accumulator, R6=loop counter, R7=temp.
+    println(".rt_mul32:");
+    println("    LOAD R4, #0");
+    println("    LOAD R5, #0");
+    println("    LOAD R6, #32");
+    println(".rt_mul32_loop:");
+    println("    LOAD R13, #1");
+    println("    AND R7, R0, R13");     // test bit 0 of rhs_lo (b)
+    println("    LOAD R14, #0");
+    println("    CMP R7, R14");
+    println("    JE .rt_mul32_skip");
+    println("    ADD R4, R4, R2");      // accum_lo += a_lo
+    println("    ADD R5, R5, R3");      // accum_hi += a_hi
+    println("    CMP R4, R2");          // carry check
+    println("    JG .rt_mul32_skip");
+    println("    JE .rt_mul32_skip");
+    println("    INC R5");
+    println(".rt_mul32_skip:");
+    // shift a (R2:R3) left 1, carrying bit 15 of R2 into bit 0 of R3
+    println("    LOAD R13, #15");
+    println("    SHR R7, R2, R13");     // R7 = bit 15 of a_lo
+    println("    LOAD R13, #1");
+    println("    SHL R2, R2, R13");
+    println("    SHL R3, R3, R13");
+    println("    OR R3, R3, R7");       // insert carry from lo into hi
+    // shift b (R0:R1) right 1 logical, carrying bit 0 of R1 into bit 15 of R0
+    println("    AND R7, R1, R13");     // R7 = bit 0 of b_hi (R13 still 1)
+    println("    SHR R0, R0, R13");     // b_lo >>= 1
+    println("    SHR R1, R1, R13");     // b_hi >>= 1
+    println("    LOAD R13, #15");
+    println("    SHL R7, R7, R13");     // R7 <<= 15 (→ bit 15)
+    println("    OR R0, R0, R7");       // insert into b_lo MSB
+    println("    DEC R6");
+    println("    JZ .rt_mul32_done");
+    println("    JMP .rt_mul32_loop");
+    println(".rt_mul32_done:");
+    println("    MOV R0, R4");
+    println("    MOV R1, R5");
+    println("    RET");
+    println("");
+
+    // Unsigned divide: R2:R3 / R0:R1 → R0:R1, remainder → R4:R5.
+    // Binary long-division, 32 iterations. Uses R4-R8.
+    println(".rt_udiv32:");
+    println("    LOAD R4, #0");     // rem_lo
+    println("    LOAD R5, #0");     // rem_hi
+    println("    LOAD R6, #0");     // quot_lo
+    println("    LOAD R7, #0");     // quot_hi
+    println("    LOAD R8, #32");    // bit counter
+    println(".rt_udiv32_loop:");
+    // capture MSB of dividend_hi (bit 31 of R2:R3)
+    println("    LOAD R13, #15");
+    println("    SHR R9, R3, R13");    // R9 = bit 15 of R3 (MSB of hi)
+    // shift dividend R2:R3 left 1
+    println("    LOAD R13, #32768");
+    println("    AND R10, R2, R13");   // R10 = MSB of dividend_lo
+    println("    LOAD R13, #1");
+    println("    SHL R2, R2, R13");
+    println("    SHL R3, R3, R13");
+    println("    LOAD R13, #0");
+    println("    CMP R10, R13");
+    println("    JE .rt_udiv32_no_dc");
+    println("    LOAD R13, #1");
+    println("    OR R3, R3, R13");    // carry lo MSB into hi
+    println(".rt_udiv32_no_dc:");
+    // shift remainder R4:R5 left 1, insert bit from dividend MSB
+    println("    LOAD R13, #32768");
+    println("    AND R10, R4, R13");  // MSB of rem_lo
+    println("    LOAD R13, #1");
+    println("    SHL R4, R4, R13");
+    println("    SHL R5, R5, R13");
+    println("    LOAD R13, #0");
+    println("    CMP R10, R13");
+    println("    JE .rt_udiv32_no_rc");
+    println("    LOAD R13, #1");
+    println("    OR R5, R5, R13");
+    println(".rt_udiv32_no_rc:");
+    println("    LOAD R13, #0");
+    println("    CMP R9, R13");       // insert dividend bit into rem_lo bit 0
+    println("    JE .rt_udiv32_no_db");
+    println("    LOAD R13, #1");
+    println("    OR R4, R4, R13");
+    println(".rt_udiv32_no_db:");
+    // shift quotient R6:R7 left 1
+    println("    LOAD R13, #32768");
+    println("    AND R10, R6, R13");
+    println("    LOAD R13, #1");
+    println("    SHL R6, R6, R13");
+    println("    SHL R7, R7, R13");
+    println("    LOAD R13, #0");
+    println("    CMP R10, R13");
+    println("    JE .rt_udiv32_no_qc");
+    println("    LOAD R13, #1");
+    println("    OR R7, R7, R13");
+    println(".rt_udiv32_no_qc:");
+    // compare remainder >= divisor (R4:R5 >= R0:R1)
+    println("    CMP R5, R1");        // compare hi
+    println("    JL .rt_udiv32_no_sub");
+    println("    JG .rt_udiv32_sub");
+    println("    CMP R4, R0");        // hi equal: compare lo
+    println("    JL .rt_udiv32_no_sub");
+    println(".rt_udiv32_sub:");
+    // remainder -= divisor; set quotient bit 0
+    println("    MOV R13, R4");       // save rem_lo
+    println("    SUB R4, R4, R0");
+    println("    SUB R5, R5, R1");
+    println("    CMP R13, R0");       // borrow if original rem_lo < div_lo
+    println("    JG .rt_udiv32_no_borrow");
+    println("    JE .rt_udiv32_no_borrow");
+    println("    DEC R5");
+    println(".rt_udiv32_no_borrow:");
+    println("    LOAD R13, #1");
+    println("    OR R6, R6, R13");    // set bit 0 of quotient
+    println(".rt_udiv32_no_sub:");
+    println("    DEC R8");
+    println("    JZ .rt_udiv32_done");
+    println("    JMP .rt_udiv32_loop");
+    println(".rt_udiv32_done:");
+    println("    MOV R0, R6");
+    println("    MOV R1, R7");
+    println("    RET");
+    println("");
+
+    // Unsigned modulo: R2:R3 %% R0:R1 → R0:R1 (remainder from division).
+    println(".rt_umod32:");
+    println("    CALL .rt_udiv32");
+    println("    MOV R0, R4");
+    println("    MOV R1, R5");
+    println("    RET");
+    println("");
+
+    // Shift left 32: R2:R3 << R0 → R0:R1. 1-bit iterative.
+    // Uses R4:R5=working copy, R6=temp.
+    println(".rt_shl32:");
+    println("    MOV R4, R2");
+    println("    MOV R5, R3");
+    println(".rt_shl32_loop:");
+    println("    LOAD R13, #0");
+    println("    CMP R0, R13");
+    println("    JE .rt_shl32_done");
+    println("    LOAD R13, #15");
+    println("    SHR R6, R4, R13");   // R6 = bit 15 of lo (carry)
+    println("    LOAD R13, #1");
+    println("    SHL R4, R4, R13");
+    println("    SHL R5, R5, R13");
+    println("    OR R5, R5, R6");     // carry lo MSB into hi bit 0
+    println("    DEC R0");
+    println("    JMP .rt_shl32_loop");
+    println(".rt_shl32_done:");
+    println("    MOV R0, R4");
+    println("    MOV R1, R5");
+    println("    RET");
+    println("");
+
+    // Logical shift right 32: R2:R3 >> R0 → R0:R1.
+    println(".rt_shr32:");
+    println("    MOV R4, R2");
+    println("    MOV R5, R3");
+    println(".rt_shr32_loop:");
+    println("    LOAD R13, #0");
+    println("    CMP R0, R13");
+    println("    JE .rt_shr32_done");
+    println("    LOAD R13, #1");
+    println("    AND R6, R5, R13");   // R6 = bit 0 of hi
+    println("    SHR R4, R4, R13");
+    println("    SHR R5, R5, R13");
+    println("    LOAD R13, #15");
+    println("    SHL R6, R6, R13");   // R6 <<= 15
+    println("    OR R4, R4, R6");     // insert hi bit 0 into lo bit 15
+    println("    DEC R0");
+    println("    JMP .rt_shr32_loop");
+    println(".rt_shr32_done:");
+    println("    MOV R0, R4");
+    println("    MOV R1, R5");
+    println("    RET");
+    println("");
+
+    // Arithmetic shift right 32: R2:R3 >> R0 → R0:R1. Preserves sign of R3.
+    println(".rt_sar32:");
+    println("    MOV R4, R2");
+    println("    MOV R5, R3");
+    println("    LOAD R13, #32768");
+    println("    AND R6, R5, R13");   // R6 = sign bit (0 or 0x8000)
+    println(".rt_sar32_loop:");
+    println("    LOAD R13, #0");
+    println("    CMP R0, R13");
+    println("    JE .rt_sar32_done");
+    println("    LOAD R13, #1");
+    println("    AND R7, R5, R13");   // bit 0 of hi
+    println("    SHR R4, R4, R13");
+    println("    SHR R5, R5, R13");
+    println("    OR R5, R5, R6");     // restore sign bit in hi
+    println("    LOAD R13, #15");
+    println("    SHL R7, R7, R13");
+    println("    OR R4, R4, R7");     // hi bit 0 → lo bit 15
+    println("    DEC R0");
+    println("    JMP .rt_sar32_loop");
+    println(".rt_sar32_done:");
+    println("    MOV R0, R4");
+    println("    MOV R1, R5");
+    println("    RET");
+    println("");
+
+    // Unsigned 32-bit LT: R2:R3 < R0:R1 (unsigned) → R0 = 1 or 0.
+    println(".rt_ucmp32_lt:");
+    println("    CMP R3, R1");
+    println("    JL .rt_ucmp32_lt_true");
+    println("    JG .rt_ucmp32_lt_false");
+    println("    CMP R2, R0");
+    println("    JL .rt_ucmp32_lt_true");
+    println("    JMP .rt_ucmp32_lt_false");
+    println(".rt_ucmp32_lt_true:");
+    println("    LOAD R0, #1");
+    println("    RET");
+    println(".rt_ucmp32_lt_false:");
+    println("    LOAD R0, #0");
+    println("    RET");
+    println("");
+
+    // Unsigned 32-bit LE: R2:R3 <= R0:R1 → R0 = 1 or 0.
+    println(".rt_ucmp32_le:");
+    println("    CMP R3, R1");
+    println("    JL .rt_ucmp32_le_true");
+    println("    JG .rt_ucmp32_le_false");
+    println("    CMP R2, R0");
+    println("    JL .rt_ucmp32_le_true");
+    println("    JE .rt_ucmp32_le_true");
+    println("    JMP .rt_ucmp32_le_false");
+    println(".rt_ucmp32_le_true:");
+    println("    LOAD R0, #1");
+    println("    RET");
+    println(".rt_ucmp32_le_false:");
+    println("    LOAD R0, #0");
+    println("    RET");
+    println("");
+
+    // Signed 32-bit LT: R2:R3 < R0:R1 (signed) → R0 = 1 or 0.
+    // Compare high words first using sign-bit check, then fall through to unsigned lo compare.
+    println(".rt_scmp32_lt:");
+    println("    LOAD R13, #32768");
+    println("    AND R14, R3, R13");   // sign bit of lhs_hi
+    println("    AND R13, R1, R13");   // sign bit of rhs_hi
+    println("    CMP R14, R13");
+    println("    JNE .rt_scmp32_lt_diff");
+    // same sign: unsigned hi comparison is valid
+    println("    CMP R3, R1");
+    println("    JL .rt_scmp32_lt_true");
+    println("    JG .rt_scmp32_lt_false");
+    println("    CMP R2, R0");
+    println("    JL .rt_scmp32_lt_true");
+    println("    JMP .rt_scmp32_lt_false");
+    println(".rt_scmp32_lt_diff:");
+    println("    LOAD R15, #0");
+    println("    CMP R14, R15");       // is lhs_hi negative?
+    println("    JE .rt_scmp32_lt_false");  // lhs >= 0, rhs < 0 → lhs > rhs
+    println("    JMP .rt_scmp32_lt_true");  // lhs < 0, rhs >= 0 → lhs < rhs
+    println(".rt_scmp32_lt_true:");
+    println("    LOAD R0, #1");
+    println("    RET");
+    println(".rt_scmp32_lt_false:");
+    println("    LOAD R0, #0");
+    println("    RET");
+    println("");
+
+    // Signed 32-bit LE: R2:R3 <= R0:R1 (signed) → R0 = 1 or 0.
+    println(".rt_scmp32_le:");
+    println("    LOAD R13, #32768");
+    println("    AND R14, R3, R13");
+    println("    AND R13, R1, R13");
+    println("    CMP R14, R13");
+    println("    JNE .rt_scmp32_le_diff");
+    println("    CMP R3, R1");
+    println("    JL .rt_scmp32_le_true");
+    println("    JG .rt_scmp32_le_false");
+    println("    CMP R2, R0");
+    println("    JL .rt_scmp32_le_true");
+    println("    JE .rt_scmp32_le_true");
+    println("    JMP .rt_scmp32_le_false");
+    println(".rt_scmp32_le_diff:");
+    println("    LOAD R15, #0");
+    println("    CMP R14, R15");
+    println("    JE .rt_scmp32_le_false");
+    println("    JMP .rt_scmp32_le_true");
+    println(".rt_scmp32_le_true:");
+    println("    LOAD R0, #1");
+    println("    RET");
+    println(".rt_scmp32_le_false:");
+    println("    LOAD R0, #0");
+    println("    RET");
+    println("");
 }
 
 static void emit_function(Obj *fn) {
@@ -683,24 +1206,53 @@ static void emit_function(Obj *fn) {
     }
 
     // Copy parameter values into their local stack slots.
-    // Params 0..ARG_REG_MAX-1 arrive in R0..R3.
-    // Params ARG_REG_MAX+ arrive on the stack: memory[R12 + 2 + (i - ARG_REG_MAX)].
-    // R12+0 = saved R12, R12+1 = return address, R12+2 = first stack param.
-    int i = 0;
+    // Each int/pointer param occupies 1 register slot; each long param occupies 2.
+    // Slots 0..ARG_REG_MAX-1 arrive in R0..R3; slots ARG_REG_MAX+ on the stack at
+    // memory[R12 + 2 + k] where k = slot - ARG_REG_MAX.
+    int slot = 0;
     for (Obj *var = fn->params; var; var = var->next) {
         int abs_off = -(var->offset);
+        // Address of lo word of this param's local slot.
         println("    LOAD R13, #%d", abs_off);
-        println("    SUB R13, R12, R13");   // R13 = address of local stack slot
-        if (i < ARG_REG_MAX) {
-            println("    STORE R13, %s", argregs[i]);
+        println("    SUB R13, R12, R13");
+
+        if (is_long_ty(var->ty)) {
+            // lo word
+            if (slot < ARG_REG_MAX)
+                println("    STORE R13, %s", argregs[slot]);
+            else {
+                int frame_off = 2 + (slot - ARG_REG_MAX);
+                println("    LOAD R14, #%d", frame_off);
+                println("    ADD R14, R12, R14");
+                println("    LOAD R14, R14");
+                println("    STORE R13, R14");
+            }
+            slot++;
+            // hi word (at local addr + 1)
+            println("    LOAD R14, #%d", abs_off - 1);
+            println("    SUB R14, R12, R14");
+            if (slot < ARG_REG_MAX)
+                println("    STORE R14, %s", argregs[slot]);
+            else {
+                int frame_off = 2 + (slot - ARG_REG_MAX);
+                println("    LOAD R15, #%d", frame_off);
+                println("    ADD R15, R12, R15");
+                println("    LOAD R15, R15");
+                println("    STORE R14, R15");
+            }
+            slot++;
         } else {
-            int frame_off = 2 + (i - ARG_REG_MAX);
-            println("    LOAD R14, #%d", frame_off);
-            println("    ADD R14, R12, R14");   // R14 = R12 + frame_off
-            println("    LOAD R14, R14");       // R14 = memory[R14] = stack arg value
-            println("    STORE R13, R14");      // write to local slot
+            if (slot < ARG_REG_MAX)
+                println("    STORE R13, %s", argregs[slot]);
+            else {
+                int frame_off = 2 + (slot - ARG_REG_MAX);
+                println("    LOAD R14, #%d", frame_off);
+                println("    ADD R14, R12, R14");
+                println("    LOAD R14, R14");
+                println("    STORE R13, R14");
+            }
+            slot++;
         }
-        i++;
     }
 
     // Function body.

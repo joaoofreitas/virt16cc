@@ -118,6 +118,59 @@ static int __place_3100__font[384] = {
     0x0000, 0x0000, 0x0000, 0x0000,  // DEL (127)
 };
 
+// 32-bit integer support
+//
+// `long` is a 32-bit signed type (2 × 16-bit words, lo word at lower address).
+// `unsigned long` is the unsigned variant.
+//
+// Supported operations: +, -, *, /, %, &, |, ^, ~, <<, >>, ==, !=, <, <=, >, >=
+// Casts: (long)int_expr  sign-extends; (int)long_expr  truncates to low 16 bits.
+//
+// Global long initializers work correctly:  long x = 100000L;
+// Large literals in expressions are limited to 16-bit range unless
+// stored first in a global or constructed via shifts:
+//   long big = (long)0x1234 << 16 | (long)0x5678;
+//
+// Long arguments use 2 register slots each (lo then hi register):
+//   long f(long a, int b, long c)  →  R0=a_lo, R1=a_hi, R2=b, R3=c_lo; c_hi on stack
+// Long return value is in R0:R1 (lo:hi).
+
+// Interrupt API
+//
+// Register a timer ISR and start it:
+//   virt16_set_tvec(my_isr);   // point TVEC at function my_isr
+//   virt16_set_tper(500);      // fire every 500 cycles (compile-time constant)
+//   virt16_ei();               // enable interrupts
+//
+// The ISR must call virt16_isr_return() instead of return.
+// It runs with interrupts disabled (re-enabled by RETI).
+// R0-R15 are caller-clobbered, so the ISR may corrupt the main program's
+// registers. For safety, keep ISRs short and store results in global memory.
+
+// Point TVEC/KVEC at a C function (fn = bare function name, no quotes).
+// Expands to the assembler label .cc_<fn> which is the compiled address.
+#define virt16_set_tvec(fn)  asm("LOAD TVEC, #.cc_" #fn)
+#define virt16_set_kvec(fn)  asm("LOAD KVEC, #.cc_" #fn)
+
+// Set timer period to a compile-time constant (TPER = 0 disables the timer).
+#define virt16_set_tper(n)   asm("LOAD TPER, #" #n)
+
+// Set timer period to a runtime value.
+// Works because R0 holds the first argument unchanged through the prologue.
+static void virt16_write_tper(int period) { asm("MOV TPER, R0"); }
+
+// Enable / disable interrupts.
+#define virt16_ei()  asm("EI")
+#define virt16_di()  asm("DI")
+
+// Use at the end of an ISR function body in place of return.
+// Tears down the compiler frame and executes RETI.
+// The compiler's RET epilogue that follows is unreachable dead code.
+#define virt16_isr_return() \
+    asm("MOV SP, R12"); \
+    asm("POP R12"); \
+    asm("RETI")
+
 static int _con_col = 0;
 static int _con_row = 0;
 
@@ -131,12 +184,27 @@ static void virt16_clear() {
     _con_row = 0;
 }
 
+// Scroll the console up by one row: copy rows 1..ROWS-1 to 0..ROWS-2,
+// then clear the last row.
+static void virt16_scroll() {
+    int *buf = (int *)VIRT16_CON_ADDR;
+    int r;
+    int c;
+    for (r = 0; r < VIRT16_ROWS - 1; r = r + 1)
+        for (c = 0; c < VIRT16_COLS; c = c + 1)
+            buf[r * VIRT16_COLS + c] = buf[(r + 1) * VIRT16_COLS + c];
+    for (c = 0; c < VIRT16_COLS; c = c + 1)
+        buf[(VIRT16_ROWS - 1) * VIRT16_COLS + c] = 0;
+}
+
 // Write one character to the console at the current cursor position.
-// Handles '\n' for newlines. Stops output if the screen is full.
+// Handles '\n' for newlines. Scrolls when the last row is exceeded.
 static void virt16_putchar(int c) {
     int *buf = (int *)VIRT16_CON_ADDR;
-    if (_con_row >= VIRT16_ROWS)
-        return;
+    if (_con_row >= VIRT16_ROWS) {
+        virt16_scroll();
+        _con_row = VIRT16_ROWS - 1;
+    }
     if (c == '\n') {
         _con_col = 0;
         _con_row = _con_row + 1;
@@ -155,6 +223,34 @@ static void virt16_print(char *s) {
     while (*s) {
         virt16_putchar(*s);
         s = s + 1;
+    }
+}
+
+// Write a decimal long (32-bit signed) to the console.
+static void virt16_print_long(long n) {
+    char digits[10];
+    int i;
+    int neg;
+    neg = 0;
+    if (n == (long)0) {
+        virt16_putchar('0');
+        return;
+    }
+    if (n < (long)0) {
+        neg = 1;
+        n = (long)0 - n;
+    }
+    i = 0;
+    while (n > (long)0) {
+        digits[i] = (int)(n % (long)10) + '0';
+        n = n / (long)10;
+        i = i + 1;
+    }
+    if (neg)
+        virt16_putchar('-');
+    while (i > 0) {
+        i = i - 1;
+        virt16_putchar(digits[i]);
     }
 }
 

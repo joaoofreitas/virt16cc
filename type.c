@@ -6,12 +6,12 @@ Type *ty_bool = &(Type){TY_BOOL, 1, 1};
 Type *ty_char = &(Type){TY_CHAR, 1, 1};
 Type *ty_short = &(Type){TY_SHORT, 1, 1};
 Type *ty_int = &(Type){TY_INT, 1, 1};
-Type *ty_long = &(Type){TY_LONG, 1, 1};
+Type *ty_long = &(Type){TY_LONG, 2, 2};
 
 Type *ty_uchar = &(Type){TY_CHAR, 1, 1, true};
 Type *ty_ushort = &(Type){TY_SHORT, 1, 1, true};
 Type *ty_uint = &(Type){TY_INT, 1, 1, true};
-Type *ty_ulong = &(Type){TY_LONG, 1, 1, true};
+Type *ty_ulong = &(Type){TY_LONG, 2, 2, true};
 
 Type *ty_float = &(Type){TY_FLOAT, 1, 1};
 Type *ty_double = &(Type){TY_DOUBLE, 1, 1};
@@ -147,9 +147,11 @@ static Type *get_common_type(Type *ty1, Type *ty2) {
   if (ty1->kind == TY_FLOAT || ty2->kind == TY_FLOAT)
     return ty_float;
 
-  if (ty1->size < 4)
+  // Promote types smaller than int (size < 1 in Virt16 word units — no-op since
+  // char/short/int are all size 1). Keep long (size 2) as-is.
+  if (ty1->size < 1)
     ty1 = ty_int;
-  if (ty2->size < 4)
+  if (ty2->size < 1)
     ty2 = ty_int;
 
   if (ty1->size != ty2->size)

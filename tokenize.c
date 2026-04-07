@@ -393,7 +393,7 @@ static bool convert_pp_int(Token *tok) {
     else if (u)
       ty = (val >> 32) ? ty_ulong : ty_uint;
     else
-      ty = (val >> 31) ? ty_long : ty_int;
+      ty = (val >> 16) ? ty_long : ((val >> 15) ? ty_uint : ty_int);
   } else {
     if (l && u)
       ty = ty_ulong;
