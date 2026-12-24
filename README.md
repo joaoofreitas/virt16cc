@@ -4,12 +4,12 @@ This is a Virt16b fork of [chibicc](https://github.com/rui314/chibicc) by
 Rui Ueyama. It preprocesses and parses one C source file, then emits Virt16
 assembly. The Virt16 assembler turns that assembly into a VM ROM.
 
-With this checkout at `virt16/chibicc-virt16`, from the Virt16 root:
+With this checkout at `virt16/virt16cc`, from the Virt16 root:
 
 ```sh
-make -C chibicc-virt16
+make -C virt16cc
 cd programs
-../chibicc-virt16/chibicc c_test.c -o c_test_gen.asm
+../virt16cc/chibicc c_test.c -o c_test_gen.asm
 python3 ../assembler/assemble.py c_test_gen.asm
 ```
 
