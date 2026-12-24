@@ -127,6 +127,9 @@ static int __place_3100__font[384] = {
 #define VIRT16_IVEC      VIRT16_MMIO(0xff04)
 #define VIRT16_IN_DATA   VIRT16_MMIO(0xff05)
 #define VIRT16_IN_STATUS VIRT16_MMIO(0xff06)
+#define VIRT16_UART_TX   VIRT16_MMIO(0xff07)
+#define VIRT16_UART_STATUS VIRT16_MMIO(0xff08)
+#define VIRT16_UART_CTRL VIRT16_MMIO(0xff09)
 
 // Mark handlers with VIRT16_ISR and return normally; the compiler emits RETI.
 #define VIRT16_ISR __attribute__((interrupt))
@@ -143,6 +146,12 @@ static void virt16_set_tper(unsigned period) {
 
 static int _con_col = 0;
 static int _con_row = 0;
+
+// Send the low byte when the UART is ready.
+static void virt16_uart_putchar(unsigned int c) {
+    while (!(VIRT16_UART_STATUS & 1)) {}
+    VIRT16_UART_TX = c;
+}
 
 // Clear the console buffer and reset the cursor.
 static void virt16_clear() {
@@ -171,6 +180,8 @@ static void virt16_scroll() {
 // Handles '\n' for newlines. Scrolls when the last row is exceeded.
 static void virt16_putchar(int c) {
     int *buf = (int *)VIRT16_CON_ADDR;
+    if (VIRT16_UART_CTRL & 1)
+        virt16_uart_putchar(c);
     if (_con_row >= VIRT16_ROWS) {
         virt16_scroll();
         _con_row = VIRT16_ROWS - 1;

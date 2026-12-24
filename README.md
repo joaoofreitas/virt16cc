@@ -22,6 +22,9 @@ Use `#include <virt16.h>` for console and memory-mapped I/O. Build one
 translation unit with `main`; there is no linker, libc, floating-point or
 atomic support. See [LICENSE](LICENSE) for the upstream license.
 
+`virt16_uart_putchar(c)` transmits the low byte. Set bit 0 of
+`VIRT16_UART_CTRL` to also mirror console print calls to UART.
+
 ### Target conventions and limits
 
 - `sizeof` and addresses count 16-bit words. Two-word values store the low
