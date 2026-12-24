@@ -1,4 +1,6 @@
-#ifndef __STDFLOAT_H
+#ifdef __virt16__
+#error "Virt16 does not support floating point"
+#elif !defined(__STDFLOAT_H)
 #define __STDFLOAT_H
 
 #define DECIMAL_DIG 21

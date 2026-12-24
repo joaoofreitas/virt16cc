@@ -1,4 +1,6 @@
-#ifndef __STDATOMIC_H
+#ifdef __virt16__
+#error "Virt16 does not support atomics"
+#elif !defined(__STDATOMIC_H)
 #define __STDATOMIC_H
 
 #define ATOMIC_BOOL_LOCK_FREE 1

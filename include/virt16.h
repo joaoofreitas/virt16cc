@@ -118,58 +118,28 @@ static int __place_3100__font[384] = {
     0x0000, 0x0000, 0x0000, 0x0000,  // DEL (127)
 };
 
-// 32-bit integer support
-//
-// `long` is a 32-bit signed type (2 × 16-bit words, lo word at lower address).
-// `unsigned long` is the unsigned variant.
-//
-// Supported operations: +, -, *, /, %, &, |, ^, ~, <<, >>, ==, !=, <, <=, >, >=
-// Casts: (long)int_expr  sign-extends; (int)long_expr  truncates to low 16 bits.
-//
-// Global long initializers work correctly:  long x = 100000L;
-// Large literals in expressions are limited to 16-bit range unless
-// stored first in a global or constructed via shifts:
-//   long big = (long)0x1234 << 16 | (long)0x5678;
-//
-// Long arguments use 2 register slots each (lo then hi register):
-//   long f(long a, int b, long c)  →  R0=a_lo, R1=a_hi, R2=b, R3=c_lo; c_hi on stack
-// Long return value is in R0:R1 (lo:hi).
+// virt16b I/O page. Reading IN_DATA acknowledges the pending input.
+#define VIRT16_MMIO(addr) (*(volatile unsigned int *)(addr))
+#define VIRT16_DISP      VIRT16_MMIO(0xff00)
+#define VIRT16_TIME      VIRT16_MMIO(0xff01)
+#define VIRT16_TPER      VIRT16_MMIO(0xff02)
+#define VIRT16_TVEC      VIRT16_MMIO(0xff03)
+#define VIRT16_IVEC      VIRT16_MMIO(0xff04)
+#define VIRT16_IN_DATA   VIRT16_MMIO(0xff05)
+#define VIRT16_IN_STATUS VIRT16_MMIO(0xff06)
 
-// Interrupt API
-//
-// Register a timer ISR and start it:
-//   virt16_set_tvec(my_isr);   // point TVEC at function my_isr
-//   virt16_set_tper(500);      // fire every 500 cycles (compile-time constant)
-//   virt16_ei();               // enable interrupts
-//
-// The ISR must call virt16_isr_return() instead of return.
-// It runs with interrupts disabled (re-enabled by RETI).
-// R0-R15 are caller-clobbered, so the ISR may corrupt the main program's
-// registers. For safety, keep ISRs short and store results in global memory.
-
-// Point TVEC/KVEC at a C function (fn = bare function name, no quotes).
-// Expands to the assembler label .cc_<fn> which is the compiled address.
-#define virt16_set_tvec(fn)  asm("LOAD TVEC, #.cc_" #fn)
-#define virt16_set_kvec(fn)  asm("LOAD KVEC, #.cc_" #fn)
-
-// Set timer period to a compile-time constant (TPER = 0 disables the timer).
-#define virt16_set_tper(n)   asm("LOAD TPER, #" #n)
-
-// Set timer period to a runtime value.
-// Works because R0 holds the first argument unchanged through the prologue.
-static void virt16_write_tper(int period) { asm("MOV TPER, R0"); }
-
-// Enable / disable interrupts.
+// Mark handlers with VIRT16_ISR and return normally; the compiler emits RETI.
+#define VIRT16_ISR __attribute__((interrupt))
+#define virt16_set_tvec(fn) (VIRT16_TVEC = (unsigned int)(fn))
+#define virt16_set_ivec(fn) (VIRT16_IVEC = (unsigned int)(fn))
+#define virt16_write_tper(n) (VIRT16_TPER = (n))
+// TIME triggers on equality, not >=. Restart it before arming a shorter period.
+static void virt16_set_tper(unsigned period) {
+    VIRT16_TIME = 0;
+    virt16_write_tper(period);
+}
 #define virt16_ei()  asm("EI")
 #define virt16_di()  asm("DI")
-
-// Use at the end of an ISR function body in place of return.
-// Tears down the compiler frame and executes RETI.
-// The compiler's RET epilogue that follows is unreachable dead code.
-#define virt16_isr_return() \
-    asm("MOV SP, R12"); \
-    asm("POP R12"); \
-    asm("RETI")
 
 static int _con_col = 0;
 static int _con_row = 0;
@@ -219,7 +189,7 @@ static void virt16_putchar(int c) {
 }
 
 // Write a null-terminated string to the console.
-static void virt16_print(char *s) {
+static void virt16_print(const char *s) {
     while (*s) {
         virt16_putchar(*s);
         s = s + 1;
@@ -229,25 +199,16 @@ static void virt16_print(char *s) {
 // Write a decimal long (32-bit signed) to the console.
 static void virt16_print_long(long n) {
     char digits[10];
-    int i;
-    int neg;
-    neg = 0;
-    if (n == (long)0) {
-        virt16_putchar('0');
-        return;
-    }
-    if (n < (long)0) {
-        neg = 1;
-        n = (long)0 - n;
-    }
-    i = 0;
-    while (n > (long)0) {
-        digits[i] = (int)(n % (long)10) + '0';
-        n = n / (long)10;
-        i = i + 1;
-    }
-    if (neg)
+    int i = 0;
+    unsigned long mag = n;
+    if (n < 0) {
         virt16_putchar('-');
+        mag = 0UL - mag;
+    }
+    do {
+        digits[i++] = '0' + mag % 10UL;
+        mag /= 10UL;
+    } while (mag);
     while (i > 0) {
         i = i - 1;
         virt16_putchar(digits[i]);
@@ -256,26 +217,17 @@ static void virt16_print_long(long n) {
 
 // Write a decimal integer to the console.
 static void virt16_print_int(int n) {
-    char digits[6];
-    int i;
-    int neg;
-    neg = 0;
-    if (n == 0) {
-        virt16_putchar('0');
-        return;
-    }
+    char digits[5];
+    int i = 0;
+    unsigned int mag = n;
     if (n < 0) {
-        neg = 1;
-        n = 0 - n;
-    }
-    i = 0;
-    while (n > 0) {
-        digits[i] = '0' + n % 10;
-        n = n / 10;
-        i = i + 1;
-    }
-    if (neg)
         virt16_putchar('-');
+        mag = 0U - mag;
+    }
+    do {
+        digits[i++] = '0' + mag % 10U;
+        mag /= 10U;
+    } while (mag);
     while (i > 0) {
         i = i - 1;
         virt16_putchar(digits[i]);

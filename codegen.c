@@ -8,7 +8,8 @@
 //   R13-R15   : scratch temporaries (caller-clobbered)
 //   SP        : stack pointer
 //
-// Args 0–3 are passed in R0–R3. Args 4+ are passed on the stack (caller-cleanup).
+// Scalars use R0-R3 when they fit (long takes two slots). Structs, overflow
+// and unnamed variadic args go on the stack. Struct results use a hidden pointer.
 // The caller pushes extra args in reverse order (argN first) before the CALL so that
 // after CALL+prologue they appear at positive offsets above the frame:
 //
@@ -27,23 +28,20 @@ static FILE *output_file;
 static int depth;
 static Obj *current_fn;
 
-typedef struct GlobalVar GlobalVar;
-struct GlobalVar {
-    GlobalVar *next;
-    Obj *obj;
-    int addr;
-};
-
-static GlobalVar *globals_head;
-static int next_global_addr;
+static Obj *globals;
+static int code_words;
+static int data_end;
 
 static const char *argregs[ARG_REG_MAX] = {"R0", "R1", "R2", "R3"};
 
 static void gen_expr(Node *node);
 static void gen_stmt(Node *node);
+static void call_runtime(char *name);
 
 __attribute__((format(printf, 1, 2)))
 static void println(char *fmt, ...) {
+    if (*fmt == ' ')
+        code_words += 2;
     va_list ap;
     va_start(ap, fmt);
     vfprintf(output_file, fmt, ap);
@@ -88,47 +86,39 @@ static void pop32(const char *lo, const char *hi) {
     depth -= 2;
 }
 
-// Register a global variable and return its assigned memory address.
-//
-// Variables named __place_XXXX__suffix are placed at fixed address 0xXXXX
-// (hex digits after "__place_"). This lets C code in headers control placement,
-// e.g. static int __place_3100__font[384] = {...} lands at 0x3100.
-static int register_global(Obj *var) {
-    for (GlobalVar *g = globals_head; g; g = g->next)
-        if (g->obj == var)
-            return g->addr;
-    GlobalVar *g = calloc(1, sizeof(GlobalVar));
-    g->obj = var;
-    if (var->name && strncmp(var->name, "__place_", 8) == 0) {
-        g->addr = (int)strtol(var->name + 8, NULL, 16);
-    } else {
-        g->addr = next_global_addr;
-        next_global_addr += var->ty->size > 0 ? var->ty->size : 1;
+static bool record_type(Type *ty) {
+    return ty->kind == TY_STRUCT || ty->kind == TY_UNION;
+}
+
+static Obj *definition(char *name) {
+    for (Obj *v = globals; v; v = v->next)
+        if (v->is_definition && !strcmp(name, v->name))
+            return v;
+    return NULL;
+}
+
+static void address(Obj *var, int reg) {
+    if (var->is_local) {
+        println("    LOAD R%d, #%d", reg, var->offset & 0xffff);
+        println("    ADD R%d, R12, R%d", reg, reg);
+        return;
     }
-    g->next = globals_head;
-    globals_head = g;
-    return g->addr;
+    Obj *def = definition(var->name);
+    if (!def)
+        error("undefined symbol: %s", var->name);
+    if (def->is_function)
+        println("    LOAD R%d, #.cc_%s", reg, def->name);
+    else
+        println("    LOAD R%d, #%d", reg, def->offset);
 }
 
 // Emit the address of node into R0.
 static void gen_addr(Node *node) {
     switch (node->kind) {
     case ND_VAR:
-        if (node->var->ty->kind == TY_VLA) {
-            // VLA: the local slot holds the allocated address.
-            int abs_off = -(node->var->offset);
-            println("    LOAD R13, #%d", abs_off);
-            println("    SUB R0, R12, R13");
+        address(node->var, 0);
+        if (node->var->ty->kind == TY_VLA)
             println("    LOAD R0, R0");
-            return;
-        }
-        if (node->var->is_local) {
-            int abs_off = -(node->var->offset);
-            println("    LOAD R13, #%d", abs_off);
-            println("    SUB R0, R12, R13");
-            return;
-        }
-        println("    LOAD R0, #0x%04X", (unsigned)register_global(node->var));
         return;
     case ND_DEREF:
         gen_expr(node->lhs);
@@ -147,6 +137,8 @@ static void gen_addr(Node *node) {
     }
     case ND_FUNCALL:
     case ND_ASSIGN:
+    case ND_CAST:
+    case ND_STMT_EXPR:
     case ND_COND:
         if (node->ty->kind == TY_STRUCT || node->ty->kind == TY_UNION) {
             gen_expr(node);
@@ -154,9 +146,7 @@ static void gen_addr(Node *node) {
         }
         break;
     case ND_VLA_PTR: {
-        int abs_off = -(node->var->offset);
-        println("    LOAD R13, #%d", abs_off);
-        println("    SUB R0, R12, R13");
+        address(node->var, 0);
         return;
     }
     default:
@@ -188,54 +178,190 @@ static void load(Type *ty) {
     }
 }
 
-// Store R0 (or R0:R1 for 32-bit long) into the address on the top of the stack. Pops the address.
-static void store(Type *ty) {
-    if (ty->kind == TY_LONG) {
-        // 32-bit store: R0=lo, R1=hi. Pop dest addr into R2.
+// Copy R0 to R2, returning the destination address.
+static void copy_record(int size) {
+    if (size) {
+        int c = count();
+        println("    MOV R13, R2");
+        println("    LOAD R14, #%d", size);
+        println(".Lcopy_%d:", c);
+        println("    LOAD R15, R0");
+        println("    STORE R13, R15");
+        println("    INC R0");
+        println("    INC R13");
+        println("    DEC R14");
+        println("    JZ .Lcopied_%d", c);
+        println("    JMP .Lcopy_%d", c);
+        println(".Lcopied_%d:", c);
+    }
+    println("    MOV R0, R2");
+}
+
+static void bitfield(Member *m, bool write) {
+    int mask = (1 << m->bit_width) - 1;
+    if (!write && m->bit_offset) {
+        println("    LOAD R13, #%d", m->bit_offset);
+        println("    SHR R0, R0, R13");
+    }
+    println("    LOAD R13, #%d", mask);
+    println("    AND R0, R0, R13");
+    if (write) {
+        println("    LOAD R13, #%d", m->bit_offset);
+        println("    SHL R3, R0, R13");
+        println("    LOAD R14, R2");
+        println("    LOAD R13, #%d", ~(mask << m->bit_offset) & 0xffff);
+        println("    AND R14, R14, R13");
+        println("    OR R14, R14, R3");
+        println("    STORE R2, R14");
+    }
+    bool sign = !m->ty->is_unsigned && m->ty->kind != TY_BOOL;
+    if (sign) {
+        println("    LOAD R13, #%d", 1 << (m->bit_width - 1));
+        println("    XOR R0, R0, R13");
+        println("    SUB R0, R0, R13");
+    }
+    if (is_long_ty(m->ty)) {
+        println("    LOAD R1, #0");
+        if (sign) {
+            println("    LOAD R13, #15");
+            println("    SHR R13, R0, R13");
+            println("    SUB R1, R1, R13");
+        }
+    }
+}
+
+static void assign(Node *node) {
+    Node *lhs = node->lhs;
+    if (lhs->kind == ND_VAR || lhs->kind == ND_VLA_PTR) {
+        gen_expr(node->rhs);
+        address(lhs->var, 2);
+    } else {
+        gen_addr(lhs);
+        push();
+        gen_expr(node->rhs);
         pop("R2");
-        println("    STORE R2, R0");      // mem[dest] = lo
-        println("    LOAD R13, #1");
-        println("    ADD R13, R2, R13");  // R13 = dest + 1
-        println("    STORE R13, R1");     // mem[dest+1] = hi
+    }
+    if (record_type(lhs->ty)) {
+        copy_record(lhs->ty->size);
         return;
     }
-    pop("R1");
-    switch (ty->kind) {
-    case TY_STRUCT:
-    case TY_UNION:
-        // Word-by-word copy from source address (R0) to dest address (R1).
-        for (int i = 0; i < ty->size; i++) {
-            if (i == 0) {
-                println("    LOAD R13, R0");
-                println("    STORE R1, R13");
-            } else {
-                println("    LOAD R14, #%d", i);
-                println("    ADD R15, R0, R14");
-                println("    LOAD R13, R15");
-                println("    ADD R15, R1, R14");
-                println("    STORE R15, R13");
-            }
+    if (lhs->kind == ND_MEMBER && lhs->member->is_bitfield) {
+        bitfield(lhs->member, true);
+        return;
+    }
+    println("    STORE R2, R0");
+    if (is_long_ty(lhs->ty)) {
+        println("    INC R2");
+        println("    STORE R2, R1");
+    }
+}
+
+static void test(Node *node) {
+    gen_expr(node);
+    if (is_long_ty(node->ty))
+        println("    OR R0, R0, R1");
+    println("    LOAD R13, #0");
+    println("    CMP R0, R13");
+}
+
+static bool in_registers(Type *ty, int *used) {
+    int words = is_long_ty(ty) ? 2 : 1;
+    if (record_type(ty) || *used + words > ARG_REG_MAX)
+        return false;
+    *used += words;
+    return true;
+}
+
+static void push_args(Node *arg, bool stack) {
+    if (!arg)
+        return;
+    push_args(arg->next, stack);
+    if (arg->pass_by_stack != stack)
+        return;
+    gen_expr(arg);
+    if (record_type(arg->ty)) {
+        println("    LOAD R2, #%d", arg->ty->size);
+        println("    SUB SP, SP, R2");
+        println("    MOV R2, SP");
+        copy_record(arg->ty->size);
+        depth += arg->ty->size;
+    } else if (is_long_ty(arg->ty)) {
+        push32();
+    } else {
+        push();
+    }
+}
+
+static void gen_call(Node *node) {
+    Obj *fn = node->lhs->kind == ND_VAR ? node->lhs->var : NULL;
+    bool direct = fn && fn->is_function;
+    if (direct && !strcmp(fn->name, "alloca") && !definition(fn->name)) {
+        gen_expr(node->args);
+        // Move live expression temporaries below the new allocation.
+        println("    MOV R14, SP");
+        println("    SUB SP, SP, R0");
+        println("    MOV R0, SP");
+        for (int i = 0; i < depth; i++) {
+            println("    LOAD R13, R14");
+            println("    STORE R0, R13");
+            println("    INC R14");
+            println("    INC R0");
         }
         return;
-    default:
-        println("    STORE R1, R0");
-        return;
+    }
+
+    int first = record_type(node->ty) ? 1 : 0;
+    int used = first;
+    Type *param = node->func_ty->params;
+    for (Node *a = node->args; a; a = a->next) {
+        a->pass_by_stack = (!param && !node->func_ty->is_oldstyle) ||
+                           !in_registers(a->ty, &used);
+        if (param)
+            param = param->next;
+    }
+    int base = depth;
+    push_args(node->args, true);
+    if (!direct) {
+        gen_expr(node->lhs);
+        push();
+    }
+    push_args(node->args, false);
+    for (int i = first; i < used; i++)
+        pop(argregs[i]);
+    if (first)
+        address(node->ret_buffer, 0);
+    if (direct) {
+        Obj *def = definition(fn->name);
+        if (!def || def->is_interrupt)
+            error_tok(node->tok, "not a callable function: %s", fn->name);
+        println("    CALL .cc_%s", fn->name);
+    } else {
+        pop("R15");
+        call_runtime("icall");
+    }
+    if (depth != base) {
+        println("    LOAD R13, #%d", depth - base);
+        println("    ADD SP, SP, R13");
+        depth = base;
     }
 }
 
 static void gen_expr(Node *node) {
+    int64_t value;
+    if (node->ty && const_value(node, &value)) {
+        println("    LOAD R0, #%d", (uint16_t)value);
+        if (is_long_ty(node->ty))
+            println("    LOAD R1, #%d", (uint16_t)(value >> 16));
+        return;
+    }
     switch (node->kind) {
     case ND_NULL_EXPR:
-        return;
-
-    case ND_NUM:
-        println("    LOAD R0, #%d", (int)(node->val & 0xFFFF));
         return;
 
     case ND_NEG:
         gen_expr(node->lhs);
         if (is_long_ty(node->ty)) {
-            println("    CALL .rt_neg32");
+            call_runtime("neg32");
         } else {
             println("    LOAD R13, #0x0000");
             println("    SUB R0, R13, R0");
@@ -245,7 +371,12 @@ static void gen_expr(Node *node) {
     case ND_VAR:
     case ND_MEMBER:
         gen_addr(node);
-        load(node->ty);
+        if (node->kind == ND_MEMBER && node->member->is_bitfield) {
+            println("    LOAD R0, R0");
+            bitfield(node->member, false);
+        } else {
+            load(node->ty);
+        }
         return;
 
     case ND_DEREF:
@@ -258,10 +389,7 @@ static void gen_expr(Node *node) {
         return;
 
     case ND_ASSIGN:
-        gen_addr(node->lhs);
-        push();
-        gen_expr(node->rhs);
-        store(node->lhs->ty);
+        assign(node);
         return;
 
     case ND_STMT_EXPR:
@@ -290,7 +418,7 @@ static void gen_expr(Node *node) {
         } else if (is_long_ty(node->ty) && !is_long_ty(node->lhs->ty)) {
             // Widen 16-bit value in R0 to 32-bit R0:R1.
             int c = count();
-            if (node->ty->is_unsigned || node->lhs->ty->is_unsigned) {
+            if (node->lhs->ty->is_unsigned || node->lhs->ty->base) {
                 println("    LOAD R1, #0");  // zero-extend
             } else {
                 // Sign-extend: if R0 >= 0x8000, R1=0xFFFF, else R1=0.
@@ -308,10 +436,8 @@ static void gen_expr(Node *node) {
         return;
 
     case ND_NOT: {
-        gen_expr(node->lhs);
+        test(node->lhs);
         int c = count();
-        println("    LOAD R13, #0x0000");
-        println("    CMP R0, R13");
         println("    LOAD R0, #1");
         println("    JE .Lnot_end_%d", c);
         println("    LOAD R0, #0");
@@ -328,12 +454,9 @@ static void gen_expr(Node *node) {
 
     case ND_LOGAND: {
         int c = count();
-        gen_expr(node->lhs);
-        println("    LOAD R13, #0");
-        println("    CMP R0, R13");
+        test(node->lhs);
         println("    JE .Lfalse_%d", c);
-        gen_expr(node->rhs);
-        println("    CMP R0, R13");
+        test(node->rhs);
         println("    JE .Lfalse_%d", c);
         println("    LOAD R0, #1");
         println("    JMP .Llogand_end_%d", c);
@@ -345,12 +468,9 @@ static void gen_expr(Node *node) {
 
     case ND_LOGOR: {
         int c = count();
-        gen_expr(node->lhs);
-        println("    LOAD R13, #0");
-        println("    CMP R0, R13");
+        test(node->lhs);
         println("    JNE .Ltrue_%d", c);
-        gen_expr(node->rhs);
-        println("    CMP R0, R13");
+        test(node->rhs);
         println("    JNE .Ltrue_%d", c);
         println("    LOAD R0, #0");
         println("    JMP .Llogor_end_%d", c);
@@ -362,9 +482,7 @@ static void gen_expr(Node *node) {
 
     case ND_COND: {
         int c = count();
-        gen_expr(node->cond);
-        println("    LOAD R13, #0");
-        println("    CMP R0, R13");
+        test(node->cond);
         println("    JE .Lelse_%d", c);
         gen_expr(node->then);
         println("    JMP .Lcond_end_%d", c);
@@ -374,84 +492,12 @@ static void gen_expr(Node *node) {
         return;
     }
 
-    case ND_FUNCALL: {
-        if (node->lhs->kind != ND_VAR)
-            error_tok(node->tok, "indirect function calls not supported");
-
-        // Collect args, compute per-arg slot sizes (long=2, others=1) and starts.
-        int nargs = 0;
-        for (Node *arg = node->args; arg; arg = arg->next) nargs++;
-        Node **args     = calloc(nargs, sizeof(Node *));
-        int  *ns        = calloc(nargs, sizeof(int));   // slot count per arg
-        int  *ss        = calloc(nargs, sizeof(int));   // slot start per arg
-        int ai = 0, cur = 0;
-        for (Node *arg = node->args; arg; arg = arg->next) {
-            args[ai] = arg;
-            ns[ai]   = is_long_ty(arg->ty) ? 2 : 1;
-            ss[ai]   = cur;
-            cur += ns[ai];
-            ai++;
-        }
-        int total_slots = cur;
-
-        // reg_slots: largest prefix of args (by slot count) that fits in ARG_REG_MAX.
-        // Never split a long arg across the reg/stack boundary.
-        int reg_slots = 0;
-        for (int i = 0; i < nargs; i++) {
-            if (reg_slots + ns[i] <= ARG_REG_MAX)
-                reg_slots += ns[i];
-            else
-                break;
-        }
-        int stack_slots = total_slots - reg_slots;
-
-        // Push stack args in REVERSE order (highest-slotted arg first → lands deepest).
-        // For a long stack arg: push HI (slot s+1) first, then LO (slot s), so LO ends
-        // up at the lower R12+k offset (closer to CALL's return addr) as required.
-        for (int i = nargs - 1; i >= 0; i--) {
-            if (ss[i] < reg_slots) break;  // reached reg args; done
-            gen_expr(args[i]);
-            if (ns[i] == 2) {
-                println("    PUSH R1");  // hi first (goes deeper)
-                push();                  // lo second (closer to CALL)
-            } else {
-                push();
-            }
-        }
-
-        // Push register args in ORDER (lowest-slotted first → ends up deepest on stack).
-        // For a long reg arg: push LO (slot s) first, then HI (slot s+1), so HI is on
-        // top and pops into argregs[s+1] in the reverse-pop pass.
-        for (int i = 0; i < nargs; i++) {
-            if (ss[i] >= reg_slots) break;  // reached stack args
-            gen_expr(args[i]);
-            if (ns[i] == 2) {
-                push();                  // lo first (deeper)
-                println("    PUSH R1");  // hi on top
-                depth++;
-            } else {
-                push();
-            }
-        }
-
-        // Pop register slots into R0..R(reg_slots-1) in reverse (top → lowest index).
-        for (int s = reg_slots - 1; s >= 0; s--)
-            pop(argregs[s]);
-
-        println("    CALL .cc_%s", node->lhs->var->name);
-
-        if (stack_slots > 0) {
-            println("    LOAD R13, #%d", stack_slots);
-            println("    ADD SP, SP, R13");
-            depth -= stack_slots;
-        }
-
-        free(args); free(ns); free(ss);
+    case ND_FUNCALL:
+        gen_call(node);
         return;
-    }
 
     case ND_LABEL_VAL:
-        error_tok(node->tok, "labels-as-values not supported");
+        println("    LOAD R0, #%s", node->unique_label);
         return;
 
     case ND_CAS:
@@ -460,14 +506,23 @@ static void gen_expr(Node *node) {
         return;
 
     case ND_MEMZERO: {
-        // ND_MEMZERO appears in expression context via ND_COMMA from lvar_initializer.
-        int abs_off = -(node->var->offset);
-        for (int i = 0; i < node->var->ty->size; i++) {
-            int word_off = abs_off - i;
-            println("    LOAD R13, #%d", word_off);
-            println("    SUB R14, R12, R13");
-            println("    LOAD R13, #0");
-            println("    STORE R14, R13");
+        int size = node->var->ty->size;
+        if (!size)
+            return;
+        address(node->var, 0);
+        println("    LOAD R13, #0");
+        int c = count();
+        if (size > 1) {
+            println("    LOAD R14, #%d", size);
+            println(".Lzero_%d:", c);
+        }
+        println("    STORE R0, R13");
+        if (size > 1) {
+            println("    INC R0");
+            println("    DEC R14");
+            println("    JZ .Lzero_end_%d", c);
+            println("    JMP .Lzero_%d", c);
+            println(".Lzero_end_%d:", c);
         }
         return;
     }
@@ -478,7 +533,18 @@ static void gen_expr(Node *node) {
 
     bool op_is_long = is_long_ty(node->lhs->ty);
 
-    if (op_is_long) {
+    if (!op_is_long && const_value(node->rhs, &value)) {
+        gen_expr(node->lhs);
+        if (node->kind == ND_MUL && value > 0 && !(value & (value - 1))) {
+            if (value != 1) {
+                println("    LOAD R13, #%d", __builtin_ctz((unsigned)value));
+                println("    SHL R0, R0, R13");
+            }
+            return;
+        }
+        println("    MOV R1, R0");
+        println("    LOAD R0, #%d", (uint16_t)value);
+    } else if (op_is_long) {
         // 32-bit binary op: lhs→R0:R1, push both; rhs→R0:R1; pop lhs into R2:R3.
         // After: R0=rhs_lo, R1=rhs_hi, R2=lhs_lo, R3=lhs_hi.
         gen_expr(node->lhs);
@@ -496,33 +562,33 @@ static void gen_expr(Node *node) {
     switch (node->kind) {
     case ND_ADD:
         if (op_is_long)
-            println("    CALL .rt_add32");
+            call_runtime("add32");
         else
             println("    ADD R0, R1, R0");
         return;
     case ND_SUB:
         if (op_is_long)
-            println("    CALL .rt_sub32");
+            call_runtime("sub32");
         else
             println("    SUB R0, R1, R0");
         return;
     case ND_MUL:
         if (op_is_long)
-            println("    CALL .rt_mul32");
+            call_runtime("mul32");
         else
-            println("    CALL .rt_mul16");
+            call_runtime("mul16");
         return;
     case ND_DIV:
-        if (op_is_long)
-            println("    CALL .rt_udiv32");
-        else
-            println("    CALL .rt_udiv16");
-        return;
     case ND_MOD:
-        if (op_is_long)
-            println("    CALL .rt_umod32");
+        if (node->ty->is_unsigned)
+            call_runtime(op_is_long ? "udiv32" : "udiv16");
         else
-            println("    CALL .rt_umod16");
+            call_runtime(op_is_long ? "sdiv32" : "sdiv16");
+        if (node->kind == ND_MOD) {
+            println("    MOV R0, R4");
+            if (op_is_long)
+                println("    MOV R1, R5");
+        }
         return;
     case ND_BITAND:
         if (op_is_long)
@@ -541,21 +607,21 @@ static void gen_expr(Node *node) {
         return;
     case ND_SHL:
         if (op_is_long)
-            println("    CALL .rt_shl32");  // R2:R3 shifted left by R0 → R0:R1
+            call_runtime("shl32");  // R2:R3 shifted left by R0 → R0:R1
         else
             println("    SHL R0, R1, R0");
         return;
     case ND_SHR:
         if (op_is_long) {
             if (node->lhs->ty->is_unsigned)
-                println("    CALL .rt_shr32");
+                call_runtime("shr32");
             else
-                println("    CALL .rt_sar32");
+                call_runtime("sar32");
         } else {
             if (node->lhs->ty->is_unsigned)
                 println("    SHR R0, R1, R0");
             else
-                println("    CALL .rt_sar16");
+                call_runtime("sar16");
         }
         return;
     case ND_EQ: {
@@ -597,38 +663,29 @@ static void gen_expr(Node *node) {
         println(".Lcmp_end_%d:", c);
         return;
     }
-    case ND_LT: {
-        if (op_is_long) {
-            if (node->lhs->ty->is_unsigned)
-                println("    CALL .rt_ucmp32_lt");  // R2:R3 < R0:R1? → R0
-            else
-                println("    CALL .rt_scmp32_lt");
-        } else {
-            // 16-bit: R1 < R0? JL fires when R1 < R0 (unsigned CMP).
-            int c = count();
-            println("    CMP R1, R0");
-            println("    LOAD R0, #1");
-            println("    JL .Lcmp_end_%d", c);
-            println("    LOAD R0, #0");
-            println(".Lcmp_end_%d:", c);
-        }
-        return;
-    }
+    case ND_LT:
     case ND_LE: {
-        if (op_is_long) {
-            if (node->lhs->ty->is_unsigned)
-                println("    CALL .rt_ucmp32_le");
-            else
-                println("    CALL .rt_scmp32_le");
-        } else {
-            int c = count();
-            println("    CMP R1, R0");
-            println("    LOAD R0, #1");
-            println("    JL .Lcmp_end_%d", c);
-            println("    JE .Lcmp_end_%d", c);
-            println("    LOAD R0, #0");
-            println(".Lcmp_end_%d:", c);
+        int c = count();
+        int l = op_is_long ? 3 : 1;
+        int r = op_is_long ? 1 : 0;
+        if (!node->lhs->ty->is_unsigned && !node->lhs->ty->base) {
+            // CMP is unsigned. Flip the sign bits to order signed values.
+            println("    LOAD R13, #32768");
+            println("    XOR R%d, R%d, R13", l, l);
+            println("    XOR R%d, R%d, R13", r, r);
         }
+        println("    CMP R%d, R%d", l, r);
+        if (op_is_long) {
+            println("    JNE .Lcmp_low_%d", c);
+            println("    CMP R2, R0");
+            println(".Lcmp_low_%d:", c);
+        }
+        println("    LOAD R0, #1");
+        println("    JL .Lcmp_end_%d", c);
+        if (node->kind == ND_LE)
+            println("    JE .Lcmp_end_%d", c);
+        println("    LOAD R0, #0");
+        println(".Lcmp_end_%d:", c);
         return;
     }
     default:
@@ -640,9 +697,7 @@ static void gen_stmt(Node *node) {
     switch (node->kind) {
     case ND_IF: {
         int c = count();
-        gen_expr(node->cond);
-        println("    LOAD R13, #0");
-        println("    CMP R0, R13");
+        test(node->cond);
         println("    JE .Lelse_%d", c);
         gen_stmt(node->then);
         if (node->els) {
@@ -662,9 +717,7 @@ static void gen_stmt(Node *node) {
             gen_stmt(node->init);
         println(".Lfor_begin_%d:", c);
         if (node->cond) {
-            gen_expr(node->cond);
-            println("    LOAD R13, #0");
-            println("    CMP R0, R13");
+            test(node->cond);
             println("    JE %s", node->brk_label);
         }
         gen_stmt(node->then);
@@ -681,9 +734,7 @@ static void gen_stmt(Node *node) {
         println(".Ldo_begin_%d:", c);
         gen_stmt(node->then);
         println("%s:", node->cont_label);
-        gen_expr(node->cond);
-        println("    LOAD R13, #0");
-        println("    CMP R0, R13");
+        test(node->cond);
         println("    JNE .Ldo_begin_%d", c);
         println("%s:", node->brk_label);
         return;
@@ -693,17 +744,26 @@ static void gen_stmt(Node *node) {
         gen_expr(node->cond);
         // Compare R0 against each case value.
         for (Node *n = node->case_next; n; n = n->case_next) {
-            if (n->begin == n->end) {
-                println("    LOAD R13, #%ld", n->begin & 0xFFFF);
+            println("    LOAD R13, #%ld", n->begin & 0xFFFF);
+            if (is_long_ty(node->cond->ty)) {
+                if (n->begin != n->end)
+                    error_tok(n->tok, "long case ranges not supported");
+                int c = count();
+                println("    CMP R0, R13");
+                println("    JNE .Lcase_%d", c);
+                println("    LOAD R13, #%ld", (n->begin >> 16) & 0xffff);
+                println("    CMP R1, R13");
+                println("    JE %s", n->label);
+                println(".Lcase_%d:", c);
+            } else if (n->begin == n->end) {
                 println("    CMP R0, R13");
                 println("    JE %s", n->label);
             } else {
-                // Range case (GNU extension): unroll as individual checks.
-                for (long v = n->begin; v <= n->end; v++) {
-                    println("    LOAD R13, #%ld", v & 0xFFFF);
-                    println("    CMP R0, R13");
-                    println("    JE %s", n->label);
-                }
+                println("    SUB R14, R0, R13");
+                println("    LOAD R13, #%ld", (n->end - n->begin) & 0xffff);
+                println("    CMP R14, R13");
+                println("    JL %s", n->label);
+                println("    JE %s", n->label);
             }
         }
         if (node->default_case)
@@ -730,7 +790,11 @@ static void gen_stmt(Node *node) {
         return;
 
     case ND_GOTO_EXPR:
-        error_tok(node->tok, "computed goto not supported");
+        gen_expr(node->lhs);
+        println("    DEC R0");
+        println("    DEC R0");
+        println("    PUSH R0");
+        println("    RET");
         return;
 
     case ND_LABEL:
@@ -741,6 +805,11 @@ static void gen_stmt(Node *node) {
     case ND_RETURN:
         if (node->lhs)
             gen_expr(node->lhs);
+        if (node->lhs && record_type(current_fn->ty->return_ty)) {
+            address(current_fn->params, 2);
+            println("    LOAD R2, R2");
+            copy_record(current_fn->ty->return_ty->size);
+        }
         println("    JMP .Lreturn_%s", current_fn->name);
         return;
 
@@ -748,21 +817,11 @@ static void gen_stmt(Node *node) {
         gen_expr(node->lhs);
         return;
 
-    case ND_MEMZERO: {
-        // Zero-initialise a local variable's stack slot(s).
-        int abs_off = -(node->var->offset);
-        for (int i = 0; i < node->var->ty->size; i++) {
-            int word_off = abs_off - i;
-            println("    LOAD R13, #%d", word_off);
-            println("    SUB R14, R12, R13");
-            println("    LOAD R13, #0");
-            println("    STORE R14, R13");
-        }
-        return;
-    }
-
     case ND_ASM:
         println("    %s", node->asm_str);
+        for (char *s = node->asm_str; *s; s++)
+            if (*s == '\n')
+                code_words += 2;
         return;
 
     default:
@@ -770,21 +829,72 @@ static void gen_stmt(Node *node) {
     }
 }
 
-static void assign_lvar_offsets(Obj *prog) {
-    for (Obj *fn = prog; fn; fn = fn->next) {
-        if (!fn->is_function)
-            continue;
-        int bottom = 0;
-        for (Obj *var = fn->locals; var; var = var->next) {
-            bottom += var->ty->size > 0 ? var->ty->size : 1;
-            bottom = align_to(bottom, var->align > 0 ? var->align : 1);
-            var->offset = -bottom;
+static void assign_lvar_offsets(Obj *fn) {
+    int used = 0;
+    int top = 2;
+    for (Obj *v = fn->params; v; v = v->next) {
+        if (in_registers(v->ty, &used)) {
+            v->offset = -used;
+        } else {
+            v->offset = top;
+            top += v->ty->size;
         }
-        fn->stack_size = bottom;
     }
+    fn->va_offset = top;
+    int bottom = used;
+    for (Obj *var = fn->locals; var; var = var->next) {
+        if (var->align > 1)
+            error("unsupported local alignment: %s", var->name);
+        if (var->offset)
+            continue;
+        bottom += var->ty->size > 0 ? var->ty->size : 1;
+        var->offset = -bottom;
+    }
+    // Even a single call needs the saved PC and frame pointer.
+    if (bottom + 2 > 0xff00 - data_end)
+        error("stack frame too large: %s", fn->name);
+    fn->stack_size = bottom;
 }
 
-static void emit_runtime_routines(void) {
+// RET advances the saved PC by two words. The original CALL stays on the stack.
+static void emit_icall(void) {
+    println(".rt_icall:");
+    println("    DEC R15");
+    println("    DEC R15");
+    println("    PUSH R15");
+    println("    RET");
+}
+
+static void negate_if_negative(int sign, int lo, bool wide) {
+    int c = count();
+    println("    LOAD R13, #32768");
+    println("    CMP R%d, R13", sign);
+    println("    JL .Lpositive_%d", c);
+    println("    LOAD R13, #0");
+    println("    SUB R%d, R13, R%d", lo, lo);
+    if (wide) {
+        println("    NOT R%d, R%d", lo + 1, lo + 1);
+        println("    JC .Lpositive_%d", c);
+        println("    INC R%d", lo + 1);
+    }
+    println(".Lpositive_%d:", c);
+}
+
+// R11 and R15 survive unsigned division. Quotient truncates toward zero;
+// the remainder has the sign of the dividend.
+static void emit_signed_division(bool wide) {
+    println(".rt_sdiv%d:", wide ? 32 : 16);
+    println("    MOV R15, R%d", wide ? 3 : 1);
+    println("    XOR R11, R15, R%d", wide ? 1 : 0);
+    negate_if_negative(15, wide ? 2 : 1, wide);
+    negate_if_negative(wide ? 1 : 0, 0, wide);
+    call_runtime(wide ? "udiv32" : "udiv16");
+    negate_if_negative(11, 0, wide);
+    negate_if_negative(15, 4, wide);
+    println("    RET");
+}
+
+static void emit_mul16(void) {
     // Multiply: R1 * R0 → R0. Clobbers R2, R3, R13, R14.
     println(".rt_mul16:");
     println("    LOAD R2, #0");
@@ -806,35 +916,37 @@ static void emit_runtime_routines(void) {
     println(".rt_mul16_done:");
     println("    MOV R0, R2");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Unsigned divide: R1 / R0 → R0. Clobbers R2, R13.
+}
+
+static void emit_udiv16(void) {
     println(".rt_udiv16:");
-    println("    LOAD R2, #0");
+    println("    LOAD R4, #0");
+    println("    LOAD R3, #16");
+    println("    LOAD R13, #15");
+    println("    LOAD R14, #1");
     println(".rt_udiv16_loop:");
-    println("    CMP R1, R0");
-    println("    JL .rt_udiv16_done");
-    println("    SUB R1, R1, R0");
-    println("    INC R2");
+    println("    SHR R2, R1, R13");
+    println("    SHL R1, R1, R14");
+    println("    SHL R4, R4, R14");
+    println("    OR R4, R4, R2");
+    println("    CMP R4, R0");
+    println("    JL .rt_udiv16_next");
+    println("    SUB R4, R4, R0");
+    println("    INC R1");
+    println(".rt_udiv16_next:");
+    println("    DEC R3");
+    println("    JZ .rt_udiv16_done");
     println("    JMP .rt_udiv16_loop");
     println(".rt_udiv16_done:");
-    println("    MOV R0, R2");
-    println("    RET");
-    println("");
-
-    // Unsigned modulo: R1 % R0 → R0. Clobbers R13.
-    println(".rt_umod16:");
-    println(".rt_umod16_loop:");
-    println("    CMP R1, R0");
-    println("    JL .rt_umod16_done");
-    println("    SUB R1, R1, R0");
-    println("    JMP .rt_umod16_loop");
-    println(".rt_umod16_done:");
     println("    MOV R0, R1");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Signed arithmetic right shift: R1 >> R0 → R0. Clobbers R2, R3, R13, R14.
+}
+
+static void emit_sar16(void) {
     println(".rt_sar16:");
     println("    LOAD R13, #32768");
     println("    AND R13, R1, R13");
@@ -850,13 +962,12 @@ static void emit_runtime_routines(void) {
     println("    OR R0, R0, R14");
     println(".rt_sar16_done:");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // ── 32-bit runtime routines ───────────────────────────────────────────────
-    // Convention: R2=lhs_lo, R3=lhs_hi, R0=rhs_lo, R1=rhs_hi → result R0:R1.
-    // Unary ops (neg32) take R0:R1 and return R0:R1.
-    // Clobbers: R13, R14, R15 (scratch); R4-R8 for longer routines.
+}
 
+// R2:R3 is the left operand, R0:R1 the right operand and result.
+static void emit_neg32(void) {
     // Negate: -(R0:R1) → R0:R1.
     println(".rt_neg32:");
     println("    NOT R0, R0");
@@ -869,9 +980,11 @@ static void emit_runtime_routines(void) {
     println("    INC R1");
     println(".rt_neg32_done:");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Add: R2:R3 + R0:R1 → R0:R1.
+}
+
+static void emit_add32(void) {
     println(".rt_add32:");
     println("    ADD R0, R2, R0");    // lo = lhs_lo + rhs_lo
     println("    ADD R1, R3, R1");    // hi = lhs_hi + rhs_hi (no carry yet)
@@ -881,9 +994,11 @@ static void emit_runtime_routines(void) {
     println("    INC R1");            // propagate carry
     println(".rt_add32_done:");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Subtract: R2:R3 - R0:R1 → R0:R1.
+}
+
+static void emit_sub32(void) {
     println(".rt_sub32:");
     println("    MOV R13, R0");       // save rhs_lo for borrow check
     println("    SUB R0, R2, R0");    // lo = lhs_lo - rhs_lo
@@ -894,9 +1009,11 @@ static void emit_runtime_routines(void) {
     println("    DEC R1");
     println(".rt_sub32_done:");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Multiply: R2:R3 * R0:R1 → R0:R1. Shift-and-add, 32 iterations.
+}
+
+static void emit_mul32(void) {
     // Uses R4:R5=accumulator, R6=loop counter, R7=temp.
     println(".rt_mul32:");
     println("    LOAD R4, #0");
@@ -936,9 +1053,11 @@ static void emit_runtime_routines(void) {
     println("    MOV R0, R4");
     println("    MOV R1, R5");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Unsigned divide: R2:R3 / R0:R1 → R0:R1, remainder → R4:R5.
+}
+
+static void emit_udiv32(void) {
     // Binary long-division, 32 iterations. Uses R4-R8.
     println(".rt_udiv32:");
     println("    LOAD R4, #0");     // rem_lo
@@ -1018,17 +1137,11 @@ static void emit_runtime_routines(void) {
     println("    MOV R0, R6");
     println("    MOV R1, R7");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Unsigned modulo: R2:R3 %% R0:R1 → R0:R1 (remainder from division).
-    println(".rt_umod32:");
-    println("    CALL .rt_udiv32");
-    println("    MOV R0, R4");
-    println("    MOV R1, R5");
-    println("    RET");
-    println("");
+}
 
-    // Shift left 32: R2:R3 << R0 → R0:R1. 1-bit iterative.
+static void emit_shl32(void) {
     // Uses R4:R5=working copy, R6=temp.
     println(".rt_shl32:");
     println("    MOV R4, R2");
@@ -1049,9 +1162,11 @@ static void emit_runtime_routines(void) {
     println("    MOV R0, R4");
     println("    MOV R1, R5");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Logical shift right 32: R2:R3 >> R0 → R0:R1.
+}
+
+static void emit_shr32(void) {
     println(".rt_shr32:");
     println("    MOV R4, R2");
     println("    MOV R5, R3");
@@ -1072,9 +1187,11 @@ static void emit_runtime_routines(void) {
     println("    MOV R0, R4");
     println("    MOV R1, R5");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Arithmetic shift right 32: R2:R3 >> R0 → R0:R1. Preserves sign of R3.
+}
+
+static void emit_sar32(void) {
     println(".rt_sar32:");
     println("    MOV R4, R2");
     println("    MOV R5, R3");
@@ -1098,174 +1215,143 @@ static void emit_runtime_routines(void) {
     println("    MOV R0, R4");
     println("    MOV R1, R5");
     println("    RET");
-    println("");
+    fputc('\n', output_file);
 
-    // Unsigned 32-bit LT: R2:R3 < R0:R1 (unsigned) → R0 = 1 or 0.
-    println(".rt_ucmp32_lt:");
-    println("    CMP R3, R1");
-    println("    JL .rt_ucmp32_lt_true");
-    println("    JG .rt_ucmp32_lt_false");
-    println("    CMP R2, R0");
-    println("    JL .rt_ucmp32_lt_true");
-    println("    JMP .rt_ucmp32_lt_false");
-    println(".rt_ucmp32_lt_true:");
-    println("    LOAD R0, #1");
-    println("    RET");
-    println(".rt_ucmp32_lt_false:");
-    println("    LOAD R0, #0");
-    println("    RET");
-    println("");
+}
 
-    // Unsigned 32-bit LE: R2:R3 <= R0:R1 → R0 = 1 or 0.
-    println(".rt_ucmp32_le:");
-    println("    CMP R3, R1");
-    println("    JL .rt_ucmp32_le_true");
-    println("    JG .rt_ucmp32_le_false");
-    println("    CMP R2, R0");
-    println("    JL .rt_ucmp32_le_true");
-    println("    JE .rt_ucmp32_le_true");
-    println("    JMP .rt_ucmp32_le_false");
-    println(".rt_ucmp32_le_true:");
-    println("    LOAD R0, #1");
-    println("    RET");
-    println(".rt_ucmp32_le_false:");
-    println("    LOAD R0, #0");
-    println("    RET");
-    println("");
+static HashMap runtime;
 
-    // Signed 32-bit LT: R2:R3 < R0:R1 (signed) → R0 = 1 or 0.
-    // Compare high words first using sign-bit check, then fall through to unsigned lo compare.
-    println(".rt_scmp32_lt:");
-    println("    LOAD R13, #32768");
-    println("    AND R14, R3, R13");   // sign bit of lhs_hi
-    println("    AND R13, R1, R13");   // sign bit of rhs_hi
-    println("    CMP R14, R13");
-    println("    JNE .rt_scmp32_lt_diff");
-    // same sign: unsigned hi comparison is valid
-    println("    CMP R3, R1");
-    println("    JL .rt_scmp32_lt_true");
-    println("    JG .rt_scmp32_lt_false");
-    println("    CMP R2, R0");
-    println("    JL .rt_scmp32_lt_true");
-    println("    JMP .rt_scmp32_lt_false");
-    println(".rt_scmp32_lt_diff:");
-    println("    LOAD R15, #0");
-    println("    CMP R14, R15");       // is lhs_hi negative?
-    println("    JE .rt_scmp32_lt_false");  // lhs >= 0, rhs < 0 → lhs > rhs
-    println("    JMP .rt_scmp32_lt_true");  // lhs < 0, rhs >= 0 → lhs < rhs
-    println(".rt_scmp32_lt_true:");
-    println("    LOAD R0, #1");
-    println("    RET");
-    println(".rt_scmp32_lt_false:");
-    println("    LOAD R0, #0");
-    println("    RET");
-    println("");
+static void call_runtime(char *name) {
+    hashmap_put(&runtime, name, name);
+    println("    CALL .rt_%s", name);
+}
 
-    // Signed 32-bit LE: R2:R3 <= R0:R1 (signed) → R0 = 1 or 0.
-    println(".rt_scmp32_le:");
-    println("    LOAD R13, #32768");
-    println("    AND R14, R3, R13");
-    println("    AND R13, R1, R13");
-    println("    CMP R14, R13");
-    println("    JNE .rt_scmp32_le_diff");
-    println("    CMP R3, R1");
-    println("    JL .rt_scmp32_le_true");
-    println("    JG .rt_scmp32_le_false");
-    println("    CMP R2, R0");
-    println("    JL .rt_scmp32_le_true");
-    println("    JE .rt_scmp32_le_true");
-    println("    JMP .rt_scmp32_le_false");
-    println(".rt_scmp32_le_diff:");
-    println("    LOAD R15, #0");
-    println("    CMP R14, R15");
-    println("    JE .rt_scmp32_le_false");
-    println("    JMP .rt_scmp32_le_true");
-    println(".rt_scmp32_le_true:");
-    println("    LOAD R0, #1");
-    println("    RET");
-    println(".rt_scmp32_le_false:");
+static void emit_runtime_routines(void) {
+    // Signed division also requests the corresponding unsigned routine.
+    if (hashmap_get(&runtime, "sdiv16"))
+        emit_signed_division(false);
+    if (hashmap_get(&runtime, "sdiv32"))
+        emit_signed_division(true);
+    static const struct {
+        char *name;
+        void (*emit)(void);
+    } routines[] = {
+        {"icall", emit_icall}, {"mul16", emit_mul16}, {"udiv16", emit_udiv16},
+        {"sar16", emit_sar16}, {"neg32", emit_neg32}, {"add32", emit_add32},
+        {"sub32", emit_sub32}, {"mul32", emit_mul32}, {"udiv32", emit_udiv32},
+        {"shl32", emit_shl32}, {"shr32", emit_shr32}, {"sar32", emit_sar32},
+    };
+    for (int i = 0; i < sizeof(routines) / sizeof(*routines); i++)
+        if (hashmap_get(&runtime, routines[i].name))
+            routines[i].emit();
+}
+
+// Hardware saves only PC. Encode flags as operands for CMP and ADD, since
+// there is no instruction to read or write a status register.
+static void interrupt_entry(void) {
+    int c = count();
+    for (int i = 0; i < 16; i++)
+        println("    PUSH R%d", i);
+    println("    PUSH A");
     println("    LOAD R0, #0");
-    println("    RET");
-    println("");
+    println("    JL .Lflags_%d", c);
+    println("    LOAD R0, #1");
+    println("    JE .Lflags_%d", c);
+    println("    LOAD R0, #2");
+    println(".Lflags_%d:", c);
+    println("    LOAD R1, #65535");
+    println("    LOAD R2, #1");
+    println("    JC .Lcarry_%d", c);
+    println("    LOAD R1, #0");
+    println("    LOAD R2, #0");
+    println(".Lcarry_%d:", c);
+    println("    JZ .Lzero_flag_%d", c);
+    println("    INC R2");
+    println(".Lzero_flag_%d:", c);
+    println("    PUSH R0");
+    println("    PUSH R1");
+    println("    PUSH R2");
+}
+
+static void interrupt_exit(void) {
+    println("    POP R2");
+    println("    POP R1");
+    println("    POP R0");
+    println("    LOAD R3, #1");
+    println("    CMP R0, R3");
+    println("    ADD R3, R1, R2");
+    println("    POP A");
+    for (int i = 15; i >= 0; i--)
+        println("    POP R%d", i);
+    println("    RETI");
 }
 
 static void emit_function(Obj *fn) {
-    if (!fn->is_definition)
-        return;
-
     current_fn = fn;
+    assign_lvar_offsets(fn);
 
     println(".cc_%s:", fn->name);
+    if (fn->is_interrupt)
+        interrupt_entry();
 
     // Prologue: save frame pointer and establish new frame.
     println("    PUSH R12");
     println("    MOV R12, SP");
-    if (fn->stack_size > 0) {
-        println("    LOAD R13, #%d", fn->stack_size);
+    int used = 0;
+    for (Obj *v = fn->params; v; v = v->next) {
+        int reg = used;
+        if (!in_registers(v->ty, &used))
+            continue;
+        if (is_long_ty(v->ty))
+            println("    PUSH R%d", reg + 1);
+        println("    PUSH R%d", reg);
+    }
+    if (fn->stack_size > used) {
+        println("    LOAD R13, #%d", fn->stack_size - used);
         println("    SUB SP, SP, R13");
     }
 
-    // Copy parameter values into their local stack slots.
-    // Each int/pointer param occupies 1 register slot; each long param occupies 2.
-    // Slots 0..ARG_REG_MAX-1 arrive in R0..R3; slots ARG_REG_MAX+ on the stack at
-    // memory[R12 + 2 + k] where k = slot - ARG_REG_MAX.
-    int slot = 0;
-    for (Obj *var = fn->params; var; var = var->next) {
-        int abs_off = -(var->offset);
-        // Address of lo word of this param's local slot.
-        println("    LOAD R13, #%d", abs_off);
-        println("    SUB R13, R12, R13");
-
-        if (is_long_ty(var->ty)) {
-            // lo word
-            if (slot < ARG_REG_MAX)
-                println("    STORE R13, %s", argregs[slot]);
-            else {
-                int frame_off = 2 + (slot - ARG_REG_MAX);
-                println("    LOAD R14, #%d", frame_off);
-                println("    ADD R14, R12, R14");
-                println("    LOAD R14, R14");
-                println("    STORE R13, R14");
-            }
-            slot++;
-            // hi word (at local addr + 1)
-            println("    LOAD R14, #%d", abs_off - 1);
-            println("    SUB R14, R12, R14");
-            if (slot < ARG_REG_MAX)
-                println("    STORE R14, %s", argregs[slot]);
-            else {
-                int frame_off = 2 + (slot - ARG_REG_MAX);
-                println("    LOAD R15, #%d", frame_off);
-                println("    ADD R15, R12, R15");
-                println("    LOAD R15, R15");
-                println("    STORE R14, R15");
-            }
-            slot++;
-        } else {
-            if (slot < ARG_REG_MAX)
-                println("    STORE R13, %s", argregs[slot]);
-            else {
-                int frame_off = 2 + (slot - ARG_REG_MAX);
-                println("    LOAD R14, #%d", frame_off);
-                println("    ADD R14, R12, R14");
-                println("    LOAD R14, R14");
-                println("    STORE R13, R14");
-            }
-            slot++;
-        }
+    if (fn->va_area) {
+        address(fn->va_area, 13);
+        println("    LOAD R14, #%d", fn->va_offset);
+        println("    ADD R14, R12, R14");
+        println("    STORE R13, R14");
     }
 
     // Function body.
     depth = 0;
     gen_stmt(fn->body);
     assert(depth == 0);
+    if (!strcmp(fn->name, "main"))
+        println("    LOAD R0, #0");
 
     // Epilogue: restore frame and return.
     println(".Lreturn_%s:", fn->name);
     println("    MOV SP, R12");
     println("    POP R12");
-    println("    RET");
-    println("");
+    if (fn->is_interrupt)
+        interrupt_exit();
+    else
+        println("    RET");
+    fputc('\n', output_file);
+}
+
+static void check_placements(Obj *prog) {
+    for (Obj *v = prog; v; v = v->next) {
+        if (v->is_function || !v->is_definition || strncmp(v->name, "__place_", 8))
+            continue;
+        int end = v->offset + v->ty->size;
+        if (v->offset < code_words)
+            error("fixed placement overlaps code: %s", v->name);
+        if (end > 0xff00 && (v->offset < 0xff00 || v->init_data))
+            error("fixed placement overlaps I/O page: %s", v->name);
+        for (Obj *other = prog; other; other = other->next) {
+            if (other == v || other->is_function || !other->is_definition)
+                continue;
+            if (other->offset < end && other->offset + other->ty->size > v->offset)
+                error("overlapping globals: %s and %s", v->name, other->name);
+        }
+    }
 }
 
 static void emit_data(Obj *prog) {
@@ -1277,45 +1363,28 @@ static void emit_data(Obj *prog) {
         if (var->ty->size <= 0)
             continue;
 
-        int addr = register_global(var);
-
-        if (!var->init_data) {
-            // BSS: VM memory is zeroed on reset, so no explicit initialisation
-            // needed; just ensure the address is reserved.
+        if (!var->init_data)
             continue;
-        }
-
-        // Handle pointer relocations (e.g. global int *p = &x).
-        if (var->rel) {
-            // Only simple single-relocation globals are supported.
-            if (var->rel->next)
-                error_tok(var->tok, "complex global initialiser not supported");
-            Relocation *rel = var->rel;
-            // Find the referenced global's address.
-            int ref_addr = -1;
-            for (GlobalVar *g = globals_head; g; g = g->next) {
-                if (g->obj->name && *rel->label &&
-                    strcmp(g->obj->name, *rel->label) == 0) {
-                    ref_addr = g->addr + (int)rel->addend;
-                    break;
-                }
-            }
-            if (ref_addr < 0)
-                error_tok(var->tok, "unresolved relocation for '%s'", *rel->label);
-            fprintf(output_file, ".PLACE 0x%04X [\n0x%04X\n]\n", addr, (unsigned)ref_addr);
-            continue;
-        }
-
-        // Emit each initialised word as a 16-bit value.
-        fprintf(output_file, ".PLACE 0x%04X [\n", addr);
+        Relocation *rel = var->rel;
+        println(".PLACE 0x%04X [", var->offset);
         for (int i = 0; i < var->ty->size; i++) {
-            unsigned int word = var->init_data_is_words
-                ? ((uint16_t *)var->init_data)[i]
-                : (unsigned char)var->init_data[i];
-            if (i < var->ty->size - 1)
-                fprintf(output_file, "0x%04X,\n", word);
-            else
-                fprintf(output_file, "0x%04X\n", word);
+            char *sep = i + 1 < var->ty->size ? "," : "";
+            if (!rel || rel->offset != i) {
+                println("0x%04X%s", var->init_data[i], sep);
+                continue;
+            }
+            char *name = *rel->label;
+            Obj *def = definition(name);
+            if (!def && strncmp(name, ".L", 2))
+                error("undefined symbol in initializer: %s", name);
+            if (def && !def->is_function) {
+                println("0x%04X%s", (uint16_t)(def->offset + rel->addend), sep);
+            } else {
+                if (rel->addend)
+                    error("unsupported code address offset: %s", name);
+                println("%s%s%s", def ? ".cc_" : "", name, sep);
+            }
+            rel = rel->next;
         }
         fprintf(output_file, "]\n");
     }
@@ -1323,33 +1392,55 @@ static void emit_data(Obj *prog) {
 
 void codegen(Obj *prog, FILE *out) {
     output_file = out;
-    globals_head = NULL;
-    next_global_addr = 0x1000;
+    globals = prog;
+    Obj *entry = definition("main");
+    if (!entry || !entry->is_function || entry->is_interrupt)
+        error("expected a main function");
+    if (record_type(entry->ty->return_ty) || entry->ty->is_variadic)
+        error("unsupported main signature");
 
-    assign_lvar_offsets(prog);
-
-    // Pre-register all globals so their addresses are fixed before emitting code.
+    int addr = 0x4000;
+    data_end = addr;
     for (Obj *var = prog; var; var = var->next) {
-        if (!var->is_function && var->is_definition && var->ty->size > 0)
-            register_global(var);
+        if (var->is_function || !var->is_definition)
+            continue;
+        int size = var->ty->size;
+        if (!strncmp(var->name, "__place_", 8)) {
+            char *end;
+            long fixed = strtol(var->name + 8, &end, 16);
+            if (end - var->name != 12 || strncmp(end, "__", 2) ||
+                fixed < 0 || fixed > 0xffff || size < 0 || size > 0x10000 - fixed)
+                error("invalid fixed placement: %s", var->name);
+            var->offset = fixed;
+            if (fixed < 0xff00)
+                data_end = MAX(data_end, fixed + size);
+        } else {
+            addr = align_to(addr, var->align ? var->align : 1);
+            if (size < 0 || size > 0xfe00 - addr)
+                error("global data does not fit in memory: %s", var->name);
+            var->offset = addr;
+            addr += size;
+            data_end = MAX(data_end, addr);
+        }
     }
 
-    // VM entry point: initialise SP and DISP, call C main(), then halt.
+    // SP grows down from the I/O page. Reset already initializes IO_DISP.
     println(".main:");
-    println("    LOAD SP, #0x2800");
-    println("    LOAD DISP, #0x3000");
+    println("    LOAD SP, #0xFF00");
+    println("    LOAD R0, #0");
+    println("    LOAD R1, #0");
+    println("    CMP R0, R1");
     println("    CALL .cc_main");
     println("    HLT");
-    println("");
+    fputc('\n', output_file);
 
-    emit_runtime_routines();
-
-    // Compiled functions.
     for (Obj *fn = prog; fn; fn = fn->next) {
-        if (fn->is_function)
+        if (fn->is_function && fn->is_definition && fn->is_live)
             emit_function(fn);
     }
-
-    // Global variable data placed after the code section.
+    emit_runtime_routines();
+    if (code_words > 0x2900)
+        error("code overlaps console: %d words, maximum %d", code_words, 0x2900);
+    check_placements(prog);
     emit_data(prog);
 }

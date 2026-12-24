@@ -6,12 +6,12 @@ Type *ty_bool = &(Type){TY_BOOL, 1, 1};
 Type *ty_char = &(Type){TY_CHAR, 1, 1};
 Type *ty_short = &(Type){TY_SHORT, 1, 1};
 Type *ty_int = &(Type){TY_INT, 1, 1};
-Type *ty_long = &(Type){TY_LONG, 2, 2};
+Type *ty_long = &(Type){TY_LONG, 2, 1};
 
 Type *ty_uchar = &(Type){TY_CHAR, 1, 1, true};
 Type *ty_ushort = &(Type){TY_SHORT, 1, 1, true};
 Type *ty_uint = &(Type){TY_INT, 1, 1, true};
-Type *ty_ulong = &(Type){TY_LONG, 2, 2, true};
+Type *ty_ulong = &(Type){TY_LONG, 2, 1, true};
 
 Type *ty_float = &(Type){TY_FLOAT, 1, 1};
 Type *ty_double = &(Type){TY_DOUBLE, 1, 1};
@@ -70,6 +70,13 @@ bool is_compatible(Type *t1, Type *t2) {
       return false;
     if (t1->is_variadic != t2->is_variadic)
       return false;
+    if (t1->is_oldstyle || t2->is_oldstyle) {
+      Type *proto = t1->is_oldstyle ? t2 : t1;
+      for (Type *p = proto->params; p; p = p->next)
+        if (integer_promotion(p) != p)
+          return false;
+      return true;
+    }
 
     Type *p1 = t1->params;
     Type *p2 = t2->params;
@@ -81,7 +88,7 @@ bool is_compatible(Type *t1, Type *t2) {
   case TY_ARRAY:
     if (!is_compatible(t1->base, t2->base))
       return false;
-    return t1->array_len < 0 && t2->array_len < 0 &&
+    return t1->array_len < 0 || t2->array_len < 0 ||
            t1->array_len == t2->array_len;
   }
   return false;
@@ -117,23 +124,32 @@ Type *array_of(Type *base, int len) {
 }
 
 Type *vla_of(Type *base, Node *len) {
-  Type *ty = new_type(TY_VLA, 8, 8);
+  Type *ty = new_type(TY_VLA, 1, 1);
   ty->base = base;
   ty->vla_len = len;
   return ty;
 }
 
 Type *enum_type(void) {
-  return new_type(TY_ENUM, 4, 4);
+  return new_type(TY_ENUM, 1, 1);
 }
 
 Type *struct_type(void) {
   return new_type(TY_STRUCT, 0, 1);
 }
 
+Type *integer_promotion(Type *ty) {
+  if (ty->kind == TY_BOOL || ty->kind == TY_CHAR ||
+      ty->kind == TY_SHORT || ty->kind == TY_ENUM)
+    return ty->is_unsigned ? ty_uint : ty_int;
+  return ty;
+}
+
 static Type *get_common_type(Type *ty1, Type *ty2) {
   if (ty1->base)
     return pointer_to(ty1->base);
+  if (ty2->base)
+    return pointer_to(ty2->base);
 
   if (ty1->kind == TY_FUNC)
     return pointer_to(ty1);
@@ -147,12 +163,8 @@ static Type *get_common_type(Type *ty1, Type *ty2) {
   if (ty1->kind == TY_FLOAT || ty2->kind == TY_FLOAT)
     return ty_float;
 
-  // Promote types smaller than int (size < 1 in Virt16 word units — no-op since
-  // char/short/int are all size 1). Keep long (size 2) as-is.
-  if (ty1->size < 1)
-    ty1 = ty_int;
-  if (ty2->size < 1)
-    ty2 = ty_int;
+  ty1 = integer_promotion(ty1);
+  ty2 = integer_promotion(ty2);
 
   if (ty1->size != ty2->size)
     return (ty1->size < ty2->size) ? ty2 : ty1;
@@ -198,6 +210,11 @@ void add_type(Node *node) {
     return;
   case ND_ADD:
   case ND_SUB:
+    if (node->lhs->ty->base && is_integer(node->rhs->ty)) {
+      node->ty = pointer_to(node->lhs->ty->base);
+      return;
+    }
+    // fall through
   case ND_MUL:
   case ND_DIV:
   case ND_MOD:
@@ -235,10 +252,15 @@ void add_type(Node *node) {
   case ND_LOGAND:
     node->ty = ty_int;
     return;
-  case ND_BITNOT:
   case ND_SHL:
   case ND_SHR:
-    node->ty = node->lhs->ty;
+    if (node->rhs->ty->kind == TY_LONG)
+      node->rhs = new_cast(node->rhs, ty_int);
+    // fall through
+  case ND_BITNOT:
+    node->ty = integer_promotion(node->lhs->ty);
+    if (node->ty != node->lhs->ty)
+      node->lhs = new_cast(node->lhs, node->ty);
     return;
   case ND_VAR:
   case ND_VLA_PTR:
@@ -258,14 +280,9 @@ void add_type(Node *node) {
   case ND_MEMBER:
     node->ty = node->member->ty;
     return;
-  case ND_ADDR: {
-    Type *ty = node->lhs->ty;
-    if (ty->kind == TY_ARRAY)
-      node->ty = pointer_to(ty->base);
-    else
-      node->ty = pointer_to(ty);
+  case ND_ADDR:
+    node->ty = pointer_to(node->lhs->ty);
     return;
-  }
   case ND_DEREF:
     if (!node->lhs->ty->base)
       error_tok(node->tok, "invalid pointer dereference");

@@ -300,6 +300,19 @@ static long eval_const_expr(Token **rest, Token *tok) {
   // Convert pp-numbers to regular numbers
   convert_pp_tokens(expr);
 
+  // In #if, int and unsigned int act as intmax_t and uintmax_t.
+  // In particular, unsuffixed 0xffff fits in a signed 32-bit word.
+  for (Token *t = expr; t->kind != TK_EOF; t = t->next) {
+    if (t->kind != TK_NUM)
+      continue;
+    if (!is_integer(t->ty))
+      error_tok(t, "expected integer constant");
+    if (t->ty == ty_uint && !memchr(t->loc, 'u', t->len) && !memchr(t->loc, 'U', t->len))
+      t->ty = ty_long;
+    else
+      t->ty = t->ty->is_unsigned ? ty_ulong : ty_long;
+  }
+
   Token *rest2;
   long val = const_expr(&rest2, expr);
   if (rest2->kind != TK_EOF)
@@ -831,7 +844,7 @@ static void read_line_marker(Token **rest, Token *tok) {
 
   if (tok->kind != TK_STR)
     error_tok(tok, "filename expected");
-  start->file->display_name = tok->str;
+  start->file->display_name = host_string(tok);
 }
 
 // Visit all tokens in `tok` while evaluating preprocessing
@@ -1059,46 +1072,42 @@ static char *format_time(struct tm *tm) {
 
 void init_macros(void) {
   // Define predefined macros
-  define_macro("_LP64", "1");
   define_macro("__C99_MACRO_WITH_VA_ARGS", "1");
-  define_macro("__ELF__", "1");
-  define_macro("__LP64__", "1");
-  define_macro("__SIZEOF_DOUBLE__", "8");
-  define_macro("__SIZEOF_FLOAT__", "4");
-  define_macro("__SIZEOF_INT__", "4");
-  define_macro("__SIZEOF_LONG_DOUBLE__", "8");
-  define_macro("__SIZEOF_LONG_LONG__", "8");
-  define_macro("__SIZEOF_LONG__", "8");
-  define_macro("__SIZEOF_POINTER__", "8");
-  define_macro("__SIZEOF_PTRDIFF_T__", "8");
-  define_macro("__SIZEOF_SHORT__", "2");
-  define_macro("__SIZEOF_SIZE_T__", "8");
-  define_macro("__SIZE_TYPE__", "unsigned long");
-  define_macro("__STDC_HOSTED__", "1");
+  define_macro("__virt16__", "1");
+  define_macro("__virt16b__", "1");
+  define_macro("__CHAR_BIT__", "16");
+  define_macro("__INT_MAX__", "32767");
+  define_macro("__LONG_MAX__", "2147483647L");
+  define_macro("__LONG_LONG_MAX__", "2147483647LL");
+  define_macro("__SIZEOF_INT__", "1");
+  define_macro("__SIZEOF_LONG_LONG__", "2");
+  define_macro("__SIZEOF_LONG__", "2");
+  define_macro("__SIZEOF_POINTER__", "1");
+  define_macro("__SIZEOF_PTRDIFF_T__", "1");
+  define_macro("__SIZEOF_SHORT__", "1");
+  define_macro("__SIZEOF_SIZE_T__", "1");
+  define_macro("__SIZEOF_WCHAR_T__", "1");
+  define_macro("__SIZE_TYPE__", "unsigned int");
+  define_macro("__PTRDIFF_TYPE__", "int");
+  define_macro("__WCHAR_TYPE__", "int");
+  define_macro("__CHAR16_TYPE__", "unsigned short");
+  define_macro("__CHAR32_TYPE__", "unsigned long");
+  define_macro("__STDC_HOSTED__", "0");
+  define_macro("__STDC_NO_ATOMICS__", "1");
   define_macro("__STDC_NO_COMPLEX__", "1");
+  define_macro("__STDC_NO_THREADS__", "1");
   define_macro("__STDC_UTF_16__", "1");
   define_macro("__STDC_UTF_32__", "1");
   define_macro("__STDC_VERSION__", "201112L");
   define_macro("__STDC__", "1");
   define_macro("__USER_LABEL_PREFIX__", "");
   define_macro("__alignof__", "_Alignof");
-  define_macro("__amd64", "1");
-  define_macro("__amd64__", "1");
   define_macro("__chibicc__", "1");
   define_macro("__const__", "const");
-  define_macro("__gnu_linux__", "1");
   define_macro("__inline__", "inline");
-  define_macro("__linux", "1");
-  define_macro("__linux__", "1");
   define_macro("__signed__", "signed");
   define_macro("__typeof__", "typeof");
-  define_macro("__unix", "1");
-  define_macro("__unix__", "1");
   define_macro("__volatile__", "volatile");
-  define_macro("__x86_64", "1");
-  define_macro("__x86_64__", "1");
-  define_macro("linux", "1");
-  define_macro("unix", "1");
 
   add_builtin("__FILE__", file_macro);
   add_builtin("__LINE__", line_macro);
@@ -1117,7 +1126,7 @@ typedef enum {
 } StringKind;
 
 static StringKind getStringKind(Token *tok) {
-  if (!strcmp(tok->loc, "u8"))
+  if (!strncmp(tok->loc, "u8", 2))
     return STR_UTF8;
 
   switch (tok->loc[0]) {
@@ -1154,10 +1163,13 @@ static void join_adjacent_string_literals(Token *tok) {
       }
     }
 
-    if (basety->size > 1)
+    if (basety->kind != TY_CHAR)
       for (Token *t = tok1; t->kind == TK_STR; t = t->next)
-        if (t->ty->base->size == 1)
-          *t = *tokenize_string_literal(t, basety);
+        if (t->ty->base->kind == TY_CHAR) {
+          Token *wide = tokenize_string_literal(t, basety);
+          t->ty = wide->ty;
+          t->str = wide->str;
+        }
 
     while (tok1->kind == TK_STR)
       tok1 = tok1->next;
@@ -1178,12 +1190,14 @@ static void join_adjacent_string_literals(Token *tok) {
     for (Token *t = tok1->next; t != tok2; t = t->next)
       len = len + t->ty->array_len - 1;
 
-    char *buf = calloc(tok1->ty->base->size, len);
+    int width = tok1->ty->base->size * sizeof(uint16_t);
+    char *buf = calloc(len, width);
 
     int i = 0;
     for (Token *t = tok1; t != tok2; t = t->next) {
-      memcpy(buf + i, t->str, t->ty->size);
-      i = i + t->ty->size - t->ty->base->size;
+      int bytes = (t->ty->array_len - 1) * width;
+      memcpy(buf + i, t->str, bytes);
+      i += bytes;
     }
 
     *tok1 = *copy_token(tok1);

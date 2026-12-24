@@ -1,7 +1,7 @@
 #include "chibicc.h"
 
 typedef enum {
-  FILE_NONE, FILE_C, FILE_ASM, FILE_OBJ, FILE_AR, FILE_DSO,
+  FILE_NONE, FILE_C,
 } FileType;
 
 StringArray include_paths;
@@ -15,24 +15,18 @@ static bool opt_M;
 static bool opt_MD;
 static bool opt_MMD;
 static bool opt_MP;
-static bool opt_S;
-static bool opt_c;
 static bool opt_cc1;
 static bool opt_hash_hash_hash;
-static bool opt_static;
-static bool opt_shared;
 static char *opt_MF;
 static char *opt_MT;
 static char *opt_o;
 
-static StringArray ld_extra_args;
 static StringArray std_include_paths;
 
 char *base_file;
 static char *output_file;
 
 static StringArray input_paths;
-static StringArray tmpfiles;
 
 static void usage(int status) {
   fprintf(stderr, "chibicc [ -o <path> ] <file>\n");
@@ -41,7 +35,7 @@ static void usage(int status) {
 
 static bool take_arg(char *arg) {
   char *x[] = {
-    "-o", "-I", "-idirafter", "-include", "-x", "-MF", "-MT", "-Xlinker",
+    "-o", "-I", "-idirafter", "-include", "-x", "-MF", "-MT",
   };
 
   for (int i = 0; i < sizeof(x) / sizeof(*x); i++)
@@ -69,8 +63,6 @@ static void define(char *str) {
 static FileType parse_opt_x(char *s) {
   if (!strcmp(s, "c"))
     return FILE_C;
-  if (!strcmp(s, "assembler"))
-    return FILE_ASM;
   if (!strcmp(s, "none"))
     return FILE_NONE;
   error("<command line>: unknown argument for -x: %s", s);
@@ -138,10 +130,8 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
-    if (!strcmp(argv[i], "-S")) {
-      opt_S = true;
+    if (!strcmp(argv[i], "-S") || !strcmp(argv[i], "-c"))
       continue;
-    }
 
     if (!strcmp(argv[i], "-fcommon")) {
       opt_fcommon = true;
@@ -150,11 +140,6 @@ static void parse_args(int argc, char **argv) {
 
     if (!strcmp(argv[i], "-fno-common")) {
       opt_fcommon = false;
-      continue;
-    }
-
-    if (!strcmp(argv[i], "-c")) {
-      opt_c = true;
       continue;
     }
 
@@ -203,20 +188,8 @@ static void parse_args(int argc, char **argv) {
       continue;
     }
 
-    if (!strncmp(argv[i], "-l", 2) || !strncmp(argv[i], "-Wl,", 4)) {
-      strarray_push(&input_paths, argv[i]);
-      continue;
-    }
-
-    if (!strcmp(argv[i], "-Xlinker")) {
-      strarray_push(&ld_extra_args, argv[++i]);
-      continue;
-    }
-
-    if (!strcmp(argv[i], "-s")) {
-      strarray_push(&ld_extra_args, "-s");
-      continue;
-    }
+    if (!strncmp(argv[i], "-Wl,", 4))
+      error("Virt16 does not support linking");
 
     if (!strcmp(argv[i], "-M")) {
       opt_M = true;
@@ -276,30 +249,6 @@ static void parse_args(int argc, char **argv) {
 
     if (!strcmp(argv[i], "-idirafter")) {
       strarray_push(&idirafter, argv[i++]);
-      continue;
-    }
-
-    if (!strcmp(argv[i], "-static")) {
-      opt_static = true;
-      strarray_push(&ld_extra_args, "-static");
-      continue;
-    }
-
-    if (!strcmp(argv[i], "-shared")) {
-      opt_shared = true;
-      strarray_push(&ld_extra_args, "-shared");
-      continue;
-    }
-
-    if (!strcmp(argv[i], "-L")) {
-      strarray_push(&ld_extra_args, "-L");
-      strarray_push(&ld_extra_args, argv[++i]);
-      continue;
-    }
-
-    if (!strncmp(argv[i], "-L", 2)) {
-      strarray_push(&ld_extra_args, "-L");
-      strarray_push(&ld_extra_args, argv[i] + 2);
       continue;
     }
 
@@ -363,22 +312,6 @@ static char *replace_extn(char *tmpl, char *extn) {
   if (dot)
     *dot = '\0';
   return format("%s%s", filename, extn);
-}
-
-static void cleanup(void) {
-  for (int i = 0; i < tmpfiles.len; i++)
-    unlink(tmpfiles.data[i]);
-}
-
-static char *create_tmpfile(void) {
-  char *path = strdup("/tmp/chibicc-XXXXXX");
-  int fd = mkstemp(path);
-  if (fd == -1)
-    error("mkstemp failed: %s", strerror(errno));
-  close(fd);
-
-  strarray_push(&tmpfiles, path);
-  return path;
 }
 
 static void run_subprocess(char **argv) {
@@ -466,7 +399,7 @@ static void print_dependencies(void) {
   if (opt_MT)
     fprintf(out, "%s:", opt_MT);
   else
-    fprintf(out, "%s:", quote_makefile(replace_extn(base_file, ".o")));
+    fprintf(out, "%s:", quote_makefile(replace_extn(base_file, ".asm")));
 
   File **files = get_input_files();
 
@@ -560,138 +493,13 @@ static void cc1(void) {
   fclose(out);
 }
 
-static void assemble(char *input, char *output) {
-  char *cmd[] = {"as", "-c", input, "-o", output, NULL};
-  run_subprocess(cmd);
-}
-
-static char *find_file(char *pattern) {
-  char *path = NULL;
-  glob_t buf = {};
-  glob(pattern, 0, NULL, &buf);
-  if (buf.gl_pathc > 0)
-    path = strdup(buf.gl_pathv[buf.gl_pathc - 1]);
-  globfree(&buf);
-  return path;
-}
-
 // Returns true if a given file exists.
 bool file_exists(char *path) {
   struct stat st;
   return !stat(path, &st);
 }
 
-static char *find_libpath(void) {
-  if (file_exists("/usr/lib/x86_64-linux-gnu/crti.o"))
-    return "/usr/lib/x86_64-linux-gnu";
-  if (file_exists("/usr/lib64/crti.o"))
-    return "/usr/lib64";
-  error("library path is not found");
-}
-
-static char *find_gcc_libpath(void) {
-  char *paths[] = {
-    "/usr/lib/gcc/x86_64-linux-gnu/*/crtbegin.o",
-    "/usr/lib/gcc/x86_64-pc-linux-gnu/*/crtbegin.o", // For Gentoo
-    "/usr/lib/gcc/x86_64-redhat-linux/*/crtbegin.o", // For Fedora
-  };
-
-  for (int i = 0; i < sizeof(paths) / sizeof(*paths); i++) {
-    char *path = find_file(paths[i]);
-    if (path)
-      return dirname(path);
-  }
-
-  error("gcc library path is not found");
-}
-
-static void run_linker(StringArray *inputs, char *output) {
-  StringArray arr = {};
-
-  strarray_push(&arr, "ld");
-  strarray_push(&arr, "-o");
-  strarray_push(&arr, output);
-  strarray_push(&arr, "-m");
-  strarray_push(&arr, "elf_x86_64");
-
-  char *libpath = find_libpath();
-  char *gcc_libpath = find_gcc_libpath();
-
-  if (opt_shared) {
-    strarray_push(&arr, format("%s/crti.o", libpath));
-    strarray_push(&arr, format("%s/crtbeginS.o", gcc_libpath));
-  } else {
-    strarray_push(&arr, format("%s/crt1.o", libpath));
-    strarray_push(&arr, format("%s/crti.o", libpath));
-    strarray_push(&arr, format("%s/crtbegin.o", gcc_libpath));
-  }
-
-  strarray_push(&arr, format("-L%s", gcc_libpath));
-  strarray_push(&arr, "-L/usr/lib/x86_64-linux-gnu");
-  strarray_push(&arr, "-L/usr/lib64");
-  strarray_push(&arr, "-L/lib64");
-  strarray_push(&arr, "-L/usr/lib/x86_64-linux-gnu");
-  strarray_push(&arr, "-L/usr/lib/x86_64-pc-linux-gnu");
-  strarray_push(&arr, "-L/usr/lib/x86_64-redhat-linux");
-  strarray_push(&arr, "-L/usr/lib");
-  strarray_push(&arr, "-L/lib");
-
-  if (!opt_static) {
-    strarray_push(&arr, "-dynamic-linker");
-    strarray_push(&arr, "/lib64/ld-linux-x86-64.so.2");
-  }
-
-  for (int i = 0; i < ld_extra_args.len; i++)
-    strarray_push(&arr, ld_extra_args.data[i]);
-
-  for (int i = 0; i < inputs->len; i++)
-    strarray_push(&arr, inputs->data[i]);
-
-  if (opt_static) {
-    strarray_push(&arr, "--start-group");
-    strarray_push(&arr, "-lgcc");
-    strarray_push(&arr, "-lgcc_eh");
-    strarray_push(&arr, "-lc");
-    strarray_push(&arr, "--end-group");
-  } else {
-    strarray_push(&arr, "-lc");
-    strarray_push(&arr, "-lgcc");
-    strarray_push(&arr, "--as-needed");
-    strarray_push(&arr, "-lgcc_s");
-    strarray_push(&arr, "--no-as-needed");
-  }
-
-  if (opt_shared)
-    strarray_push(&arr, format("%s/crtendS.o", gcc_libpath));
-  else
-    strarray_push(&arr, format("%s/crtend.o", gcc_libpath));
-
-  strarray_push(&arr, format("%s/crtn.o", libpath));
-  strarray_push(&arr, NULL);
-
-  run_subprocess(arr.data);
-}
-
-static FileType get_file_type(char *filename) {
-  if (opt_x != FILE_NONE)
-    return opt_x;
-
-  if (endswith(filename, ".a"))
-    return FILE_AR;
-  if (endswith(filename, ".so"))
-    return FILE_DSO;
-  if (endswith(filename, ".o"))
-    return FILE_OBJ;
-  if (endswith(filename, ".c"))
-    return FILE_C;
-  if (endswith(filename, ".s"))
-    return FILE_ASM;
-
-  error("<command line>: unknown file extension: %s", filename);
-}
-
 int main(int argc, char **argv) {
-  atexit(cleanup);
   init_macros();
   parse_args(argc, argv);
 
@@ -701,51 +509,14 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (input_paths.len > 1 && opt_o && (opt_c || opt_S | opt_E))
-    error("cannot specify '-o' with '-c,' '-S' or '-E' with multiple files");
-
-  StringArray ld_args = {};
+  if (input_paths.len > 1 && opt_o)
+    error("cannot specify '-o' with multiple files");
 
   for (int i = 0; i < input_paths.len; i++) {
     char *input = input_paths.data[i];
 
-    if (!strncmp(input, "-l", 2)) {
-      strarray_push(&ld_args, input);
-      continue;
-    }
-
-    if (!strncmp(input, "-Wl,", 4)) {
-      char *s = strdup(input + 4);
-      char *arg = strtok(s, ",");
-      while (arg) {
-        strarray_push(&ld_args, arg);
-        arg = strtok(NULL, ",");
-      }
-      continue;
-    }
-
-    char *output;
-    if (opt_o)
-      output = opt_o;
-    else
-      output = replace_extn(input, ".asm");
-
-    FileType type = get_file_type(input);
-
-    // Handle .o or .a
-    if (type == FILE_OBJ || type == FILE_AR || type == FILE_DSO) {
-      strarray_push(&ld_args, input);
-      continue;
-    }
-
-    // Handle .s
-    if (type == FILE_ASM) {
-      if (!opt_S)
-        assemble(input, output);
-      continue;
-    }
-
-    assert(type == FILE_C);
+    if (opt_x != FILE_C && !endswith(input, ".c"))
+      error("expected C source: %s", input);
 
     // Just preprocess
     if (opt_E || opt_M) {
@@ -754,11 +525,8 @@ int main(int argc, char **argv) {
     }
 
     // Compile to Virt16 assembly (always; no assemble or link step)
-    run_cc1(argc, argv, input, output);
-    continue;
+    run_cc1(argc, argv, input, opt_o ? opt_o : replace_extn(input, ".asm"));
   }
 
-  if (ld_args.len > 0)
-    run_linker(&ld_args, opt_o ? opt_o : "a.out");
   return 0;
 }

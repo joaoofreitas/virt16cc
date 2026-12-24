@@ -77,7 +77,7 @@ void warn_tok(Token *tok, char *fmt, ...) {
 
 // Consumes the current token if it matches `op`.
 bool equal(Token *tok, char *op) {
-  return memcmp(tok->loc, op, tok->len) == 0 && op[tok->len] == '\0';
+  return strlen(op) == tok->len && !memcmp(tok->loc, op, tok->len);
 }
 
 // Ensure that the current token is `op`.
@@ -196,7 +196,7 @@ static int read_escaped_char(char **new_pos, char *p) {
     if (!isxdigit(*p))
       error_at(p, "invalid hex escape sequence");
 
-    int c = 0;
+    uint32_t c = 0;
     for (; isxdigit(*p); p++)
       c = (c << 4) + from_hex(*p);
     *new_pos = p;
@@ -244,20 +244,33 @@ static char *string_literal_end(char *p) {
 
 static Token *read_string_literal(char *start, char *quote) {
   char *end = string_literal_end(quote + 1);
-  char *buf = calloc(1, end - quote);
+  uint16_t *buf = calloc(end - quote, sizeof(*buf));
   int len = 0;
 
   for (char *p = quote + 1; p < end;) {
     if (*p == '\\')
       buf[len++] = read_escaped_char(&p, p + 1);
     else
-      buf[len++] = *p++;
+      buf[len++] = (unsigned char)*p++;
   }
 
   Token *tok = new_token(TK_STR, start, end + 1);
   tok->ty = array_of(ty_char, len + 1);
-  tok->str = buf;
+  tok->str = (char *)buf;
   return tok;
+}
+
+char *host_string(Token *tok) {
+  if (tok->ty->base->kind != TY_CHAR)
+    error_tok(tok, "expected ordinary string literal");
+  uint16_t *words = (uint16_t *)tok->str;
+  char *text = calloc(tok->ty->array_len, 1);
+  for (int i = 0; i < tok->ty->array_len; i++) {
+    if (words[i] > UINT8_MAX)
+      error_tok(tok, "character does not fit in host text");
+    text[i] = words[i];
+  }
+  return text;
 }
 
 // Read a UTF-8-encoded string literal and transcode it in UTF-16.
@@ -267,7 +280,7 @@ static Token *read_string_literal(char *start, char *quote) {
 // equal to or larger than that are encoded in 4 bytes. Each 2 bytes
 // in the 4 byte sequence is called "surrogate", and a 4 byte sequence
 // is called a "surrogate pair".
-static Token *read_utf16_string_literal(char *start, char *quote) {
+static Token *read_utf16_string_literal(char *start, char *quote, Type *ty) {
   char *end = string_literal_end(quote + 1);
   uint16_t *buf = calloc(2, end - start);
   int len = 0;
@@ -291,7 +304,7 @@ static Token *read_utf16_string_literal(char *start, char *quote) {
   }
 
   Token *tok = new_token(TK_STR, start, end + 1);
-  tok->ty = array_of(ty_ushort, len + 1);
+  tok->ty = array_of(ty, len + 1);
   tok->str = (char *)buf;
   return tok;
 }
@@ -354,7 +367,7 @@ static bool convert_pp_int(Token *tok) {
     base = 8;
   }
 
-  int64_t val = strtoul(p, &p, base);
+  uint64_t val = strtoull(p, &p, base);
 
   // Read U, L or LL suffixes.
   bool l = false;
@@ -383,33 +396,17 @@ static bool convert_pp_int(Token *tok) {
   if (p != tok->loc + tok->len)
     return false;
 
-  // Infer a type.
+  if (val > UINT32_MAX)
+    error_tok(tok, "integer constant exceeds 32 bits");
+
+  // Unsuffixed decimal constants try signed types before unsigned.
   Type *ty;
-  if (base == 10) {
-    if (l && u)
-      ty = ty_ulong;
-    else if (l)
-      ty = ty_long;
-    else if (u)
-      ty = (val >> 32) ? ty_ulong : ty_uint;
-    else
-      ty = (val >> 16) ? ty_long : ((val >> 15) ? ty_uint : ty_int);
-  } else {
-    if (l && u)
-      ty = ty_ulong;
-    else if (l)
-      ty = (val >> 63) ? ty_ulong : ty_long;
-    else if (u)
-      ty = (val >> 32) ? ty_ulong : ty_uint;
-    else if (val >> 63)
-      ty = ty_ulong;
-    else if (val >> 32)
-      ty = ty_long;
-    else if (val >> 31)
-      ty = ty_uint;
-    else
-      ty = ty_int;
-  }
+  if (!l && !u && val <= INT16_MAX)
+    ty = ty_int;
+  else if (!l && (u || base != 10) && val <= UINT16_MAX)
+    ty = ty_uint;
+  else
+    ty = (u || val > INT32_MAX) ? ty_ulong : ty_long;
 
   tok->kind = TK_NUM;
   tok->val = val;
@@ -478,8 +475,8 @@ static void add_line_numbers(Token *tok) {
 
 Token *tokenize_string_literal(Token *tok, Type *basety) {
   Token *t;
-  if (basety->size == 2)
-    t = read_utf16_string_literal(tok->loc, tok->loc);
+  if (basety->kind != TY_LONG)
+    t = read_utf16_string_literal(tok->loc, tok->loc, basety);
   else
     t = read_utf32_string_literal(tok->loc, tok->loc, basety);
   t->next = tok->next;
@@ -563,21 +560,21 @@ Token *tokenize(File *file) {
 
     // UTF-16 string literal
     if (startswith(p, "u\"")) {
-      cur = cur->next = read_utf16_string_literal(p, p + 1);
+      cur = cur->next = read_utf16_string_literal(p, p + 1, ty_ushort);
       p += cur->len;
       continue;
     }
 
     // Wide string literal
     if (startswith(p, "L\"")) {
-      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_int);
+      cur = cur->next = read_utf16_string_literal(p, p + 1, ty_int);
       p += cur->len;
       continue;
     }
 
     // UTF-32 string literal
     if (startswith(p, "U\"")) {
-      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_uint);
+      cur = cur->next = read_utf32_string_literal(p, p + 1, ty_ulong);
       p += cur->len;
       continue;
     }
@@ -585,7 +582,7 @@ Token *tokenize(File *file) {
     // Character literal
     if (*p == '\'') {
       cur = cur->next = read_char_literal(p, p, ty_int);
-      cur->val = (char)cur->val;
+      cur->val = (int16_t)cur->val;
       p += cur->len;
       continue;
     }
@@ -601,13 +598,15 @@ Token *tokenize(File *file) {
     // Wide character literal
     if (startswith(p, "L'")) {
       cur = cur->next = read_char_literal(p, p + 1, ty_int);
+      cur->val = (int16_t)cur->val;
       p += cur->len;
       continue;
     }
 
     // UTF-32 character literal
     if (startswith(p, "U'")) {
-      cur = cur->next = read_char_literal(p, p + 1, ty_uint);
+      cur = cur->next = read_char_literal(p, p + 1, ty_ulong);
+      cur->val = (uint32_t)cur->val;
       p += cur->len;
       continue;
     }
@@ -784,7 +783,7 @@ Token *tokenize_file(char *path) {
   // If exists, just skip them because they are useless bytes.
   // (It is actually not recommended to add BOM markers to UTF-8
   // texts, but it's not uncommon particularly on Windows.)
-  if (!memcmp(p, "\xef\xbb\xbf", 3))
+  if (startswith(p, "\xef\xbb\xbf"))
     p += 3;
 
   canonicalize_newline(p);

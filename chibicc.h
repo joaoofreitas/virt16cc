@@ -79,7 +79,7 @@ struct Token {
   char *loc;        // Token location
   int len;          // Token length
   Type *ty;         // Used if TK_NUM or TK_STR
-  char *str;        // String literal contents including terminating '\0'
+  char *str;        // Literal elements: uint16_t, or uint32_t for U"..."
 
   File *file;       // Source location
   char *filename;   // Filename
@@ -102,6 +102,10 @@ void convert_pp_tokens(Token *tok);
 File **get_input_files(void);
 File *new_file(char *name, int file_no, char *contents);
 Token *tokenize_string_literal(Token *tok, Type *basety);
+/// Converts an ordinary literal to host text for asm and #line.
+/// @param tok string literal token
+/// @return null-terminated byte string
+char *host_string(Token *tok);
 Token *tokenize(File *file);
 Token *tokenize_file(char *filename);
 
@@ -143,20 +147,20 @@ struct Obj {
   // Global variable
   bool is_tentative;
   bool is_tls;
-  char *init_data;
-  bool init_data_is_words; // init_data stores uint16_t per element (Virt16 word values)
+  uint16_t *init_data;
   Relocation *rel;
 
   // Function
   bool is_inline;
+  bool is_interrupt;
   Obj *params;
   Node *body;
   Obj *locals;
   Obj *va_area;
-  Obj *alloca_bottom;
+  int va_offset;
   int stack_size;
 
-  // Static inline function
+  // Function reachability
   bool is_live;
   bool is_root;
   StringArray refs;
@@ -279,10 +283,6 @@ struct Node {
   Node *cas_old;
   Node *cas_new;
 
-  // Atomic op= operators
-  Obj *atomic_addr;
-  Node *atomic_expr;
-
   // Variable
   Obj *var;
 
@@ -292,6 +292,11 @@ struct Node {
 };
 
 Node *new_cast(Node *expr, Type *ty);
+/// Evaluates a pure, numeric constant expression.
+/// @param node expression to test
+/// @param value receives the target-width result on success
+/// @return true if no runtime evaluation or relocation is needed
+bool const_value(Node *node, int64_t *value);
 int64_t const_expr(Token **rest, Token *tok);
 Obj *parse(Token *tok);
 
@@ -323,7 +328,6 @@ struct Type {
   int size;           // sizeof() value
   int align;          // alignment
   bool is_unsigned;   // unsigned or signed
-  bool is_atomic;     // true if _Atomic
   Type *origin;       // for type compatibility check
 
   // Pointer-to or array-of type. We intentionally use the same member
@@ -356,6 +360,7 @@ struct Type {
   Type *return_ty;
   Type *params;
   bool is_variadic;
+  bool is_oldstyle;
   Type *next;
 };
 
@@ -396,6 +401,10 @@ bool is_integer(Type *ty);
 bool is_flonum(Type *ty);
 bool is_numeric(Type *ty);
 bool is_compatible(Type *t1, Type *t2);
+/// Applies the Virt16 integer promotions.
+/// @param ty operand type
+/// @return promoted type, or the original type if no promotion applies
+Type *integer_promotion(Type *ty);
 Type *copy_type(Type *ty);
 Type *pointer_to(Type *base);
 Type *func_type(Type *return_ty);

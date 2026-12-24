@@ -44,6 +44,7 @@ typedef struct {
   bool is_static;
   bool is_extern;
   bool is_inline;
+  bool is_interrupt;
   bool is_tls;
   int align;
 } VarAttr;
@@ -126,11 +127,11 @@ static Node *expr_stmt(Token **rest, Token *tok);
 static Node *expr(Token **rest, Token *tok);
 static int64_t eval(Node *node);
 static int64_t eval2(Node *node, char ***label);
+static int64_t eval_raw(Node *node, char ***label);
 static int64_t eval_rval(Node *node, char ***label);
 static bool is_const_expr(Node *node);
 static Node *assign(Token **rest, Token *tok);
 static Node *logor(Token **rest, Token *tok);
-static double eval_double(Node *node);
 static Node *conditional(Token **rest, Token *tok);
 static Node *logand(Token **rest, Token *tok);
 static Node *bitor(Token **rest, Token *tok);
@@ -155,10 +156,6 @@ static Token *parse_typedef(Token *tok, Type *basety);
 static bool is_function(Token *tok);
 static Token *function(Token *tok, Type *basety, VarAttr *attr);
 static Token *global_variable(Token *tok, Type *basety, VarAttr *attr);
-
-static int align_down(int n, int align) {
-  return align_to(n - align + 1, align);
-}
 
 static void enter_scope(void) {
   Scope *sc = calloc(1, sizeof(Scope));
@@ -215,10 +212,10 @@ static Node *new_num(int64_t val, Token *tok) {
   return node;
 }
 
-static Node *new_ulong(long val, Token *tok) {
+static Node *new_uint(long val, Token *tok) {
   Node *node = new_node(ND_NUM, tok);
   node->val = val;
-  node->ty = ty_ulong;
+  node->ty = ty_uint;
   return node;
 }
 
@@ -326,9 +323,28 @@ static Obj *new_anon_gvar(Type *ty) {
   return new_gvar(new_unique_name(), ty);
 }
 
+static uint32_t string_element(char *p, Type *base, int i) {
+  switch (base->kind) {
+  case TY_CHAR:
+  case TY_SHORT:
+  case TY_INT: return ((uint16_t *)p)[i];
+  case TY_LONG: return ((uint32_t *)p)[i];
+  default: unreachable();
+  }
+}
+
+static void write_buf(uint16_t *buf, uint32_t val, int size) {
+  buf[0] = val;
+  if (size == 2)
+    buf[1] = val >> 16;
+}
+
 static Obj *new_string_literal(char *p, Type *ty) {
   Obj *var = new_anon_gvar(ty);
-  var->init_data = p;
+  var->init_data = calloc(ty->size, sizeof(uint16_t));
+  for (int i = 0; i < ty->array_len; i++)
+    write_buf(var->init_data + i * ty->base->size,
+              string_element(p, ty->base, i), ty->base->size);
   return var;
 }
 
@@ -349,6 +365,16 @@ static Type *find_typedef(Token *tok) {
 
 static void push_tag_scope(Token *tok, Type *ty) {
   hashmap_put2(&scope->tags, tok->loc, tok->len, ty);
+}
+
+static Token *interrupt_attribute(Token *tok, VarAttr *attr) {
+  if (!attr)
+    error_tok(tok, "unexpected attribute");
+  tok = skip(tok->next, "(");
+  tok = skip(tok, "(");
+  tok = skip(tok, "interrupt");
+  attr->is_interrupt = true;
+  return skip(skip(tok, ")"), ")");
 }
 
 // declspec = ("void" | "_Bool" | "char" | "short" | "int" | "long"
@@ -392,9 +418,13 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
 
   Type *ty = ty_int;
   int counter = 0;
-  bool is_atomic = false;
 
   while (is_typename(tok)) {
+    if (equal(tok, "__attribute__")) {
+      tok = interrupt_attribute(tok, attr);
+      continue;
+    }
+
     // Handle storage class specifiers.
     if (equal(tok, "typedef") || equal(tok, "static") || equal(tok, "extern") ||
         equal(tok, "inline") || equal(tok, "_Thread_local") || equal(tok, "__thread")) {
@@ -427,15 +457,8 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
         consume(&tok, tok, "__restrict__") || consume(&tok, tok, "_Noreturn"))
       continue;
 
-    if (equal(tok, "_Atomic")) {
-      tok = tok->next;
-      if (equal(tok , "(")) {
-        ty = typename(&tok, tok->next);
-        tok = skip(tok, ")");
-      }
-      is_atomic = true;
-      continue;
-    }
+    if (equal(tok, "_Atomic"))
+      error_tok(tok, "atomic types are not supported on Virt16");
 
     if (equal(tok, "_Alignas")) {
       if (!attr)
@@ -548,24 +571,14 @@ static Type *declspec(Token **rest, Token *tok, VarAttr *attr) {
       ty = ty_ulong;
       break;
     case FLOAT:
-      ty = ty_float;
-      break;
     case DOUBLE:
-      ty = ty_double;
-      break;
     case LONG + DOUBLE:
-      ty = ty_ldouble;
-      break;
+      error_tok(tok, "floating point is not supported on Virt16");
     default:
       error_tok(tok, "invalid type");
     }
 
     tok = tok->next;
-  }
-
-  if (is_atomic) {
-    ty = copy_type(ty);
-    ty->is_atomic = true;
   }
 
   *rest = tok;
@@ -615,12 +628,10 @@ static Type *func_params(Token **rest, Token *tok, Type *ty) {
     cur = cur->next = copy_type(ty2);
   }
 
-  if (cur == &head)
-    is_variadic = true;
-
   ty = func_type(ty);
   ty->params = head.next;
   ty->is_variadic = is_variadic;
+  ty->is_oldstyle = !head.next && !is_variadic;
   *rest = tok->next;
   return ty;
 }
@@ -641,7 +652,10 @@ static Type *array_dimensions(Token **rest, Token *tok, Type *ty) {
 
   if (ty->kind == TY_VLA || !is_const_expr(expr))
     return vla_of(ty, expr);
-  return array_of(ty, eval(expr));
+  int64_t len = eval(expr);
+  if (len < 0 || len > UINT16_MAX || len * ty->size > UINT16_MAX)
+    error_tok(expr->tok, "invalid array size for Virt16");
+  return array_of(ty, len);
 }
 
 // type-suffix = "(" func-params
@@ -817,7 +831,7 @@ static Node *compute_vla_size(Type *ty, Token *tok) {
   else
     base_sz = new_num(ty->base->size, tok);
 
-  ty->vla_size = new_lvar("", ty_ulong);
+  ty->vla_size = new_lvar("", ty_uint);
   Node *expr = new_binary(ND_ASSIGN, new_var_node(ty->vla_size, tok),
                           new_binary(ND_MUL, ty->vla_len, base_sz, tok),
                           tok);
@@ -918,27 +932,10 @@ static void string_initializer(Token **rest, Token *tok, Initializer *init) {
 
   int len = MIN(init->ty->array_len, tok->ty->array_len);
 
-  switch (init->ty->base->size) {
-  case 1: {
-    char *str = tok->str;
-    for (int i = 0; i < len; i++)
-      init->children[i]->expr = new_num(str[i], tok);
-    break;
-  }
-  case 2: {
-    uint16_t *str = (uint16_t *)tok->str;
-    for (int i = 0; i < len; i++)
-      init->children[i]->expr = new_num(str[i], tok);
-    break;
-  }
-  case 4: {
-    uint32_t *str = (uint32_t *)tok->str;
-    for (int i = 0; i < len; i++)
-      init->children[i]->expr = new_num(str[i], tok);
-    break;
-  }
-  default:
-    unreachable();
+  for (int i = 0; i < len; i++) {
+    Node *elem = new_num(string_element(tok->str, tok->ty->base, i), tok);
+    elem->ty = tok->ty->base;
+    init->children[i]->expr = elem;
   }
 
   *rest = tok->next;
@@ -1381,38 +1378,10 @@ static Node *lvar_initializer(Token **rest, Token *tok, Obj *var) {
   return new_binary(ND_COMMA, lhs, rhs, tok);
 }
 
-static uint64_t read_buf(char *buf, int sz) {
-  if (sz == 1)
-    return *buf;
-  if (sz == 2)
-    return *(uint16_t *)buf;
-  if (sz == 4)
-    return *(uint32_t *)buf;
-  if (sz == 8)
-    return *(uint64_t *)buf;
-  unreachable();
-}
-
-static void write_buf(char *buf, uint64_t val, int sz) {
-  if (sz == 1)
-    *(uint16_t *)buf = (uint16_t)val; // preserve full 16-bit Virt16 word
-  else if (sz == 2) {
-    // 32-bit long: store lo word then hi word (each 2 bytes in the init_data buffer).
-    *(uint16_t *)buf = (uint16_t)(val & 0xFFFF);
-    *(uint16_t *)(buf + 2) = (uint16_t)((val >> 16) & 0xFFFF);
-  } else if (sz == 4)
-    *(uint32_t *)buf = val;
-  else if (sz == 8)
-    *(uint64_t *)buf = val;
-  else
-    unreachable();
-}
-
 static Relocation *
-write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int offset) {
+write_gvar_data(Relocation *cur, Initializer *init, Type *ty, uint16_t *buf, int offset) {
   if (ty->kind == TY_ARRAY) {
-    int sz = ty->base->size;
-    int step = sz * 2; // 2 bytes per Virt16 word in init_data buffer (sz=1→2, sz=2→4)
+    int step = ty->base->size;
     for (int i = 0; i < ty->array_len; i++)
       cur = write_gvar_data(cur, init->children[i], ty->base, buf, offset + step * i);
     return cur;
@@ -1423,14 +1392,11 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
       if (mem->is_bitfield) {
         Node *expr = init->children[mem->idx]->expr;
         if (!expr)
-          break;
+          continue;
 
-        char *loc = buf + offset + mem->offset;
-        uint64_t oldval = read_buf(loc, mem->ty->size);
-        uint64_t newval = eval(expr);
-        uint64_t mask = (1L << mem->bit_width) - 1;
-        uint64_t combined = oldval | ((newval & mask) << mem->bit_offset);
-        write_buf(loc, combined, mem->ty->size);
+        uint32_t mask = (1u << mem->bit_width) - 1;
+        uint32_t val = eval(new_cast(expr, mem->ty));
+        buf[offset + mem->offset] |= (val & mask) << mem->bit_offset;
       } else {
         cur = write_gvar_data(cur, init->children[mem->idx], mem->ty, buf,
                               offset + mem->offset);
@@ -1449,18 +1415,8 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
   if (!init->expr)
     return cur;
 
-  if (ty->kind == TY_FLOAT) {
-    *(float *)(buf + offset) = eval_double(init->expr);
-    return cur;
-  }
-
-  if (ty->kind == TY_DOUBLE) {
-    *(double *)(buf + offset) = eval_double(init->expr);
-    return cur;
-  }
-
   char **label = NULL;
-  uint64_t val = eval2(init->expr, &label);
+  int64_t val = eval2(new_cast(init->expr, ty), &label);
 
   if (!label) {
     write_buf(buf + offset, val, ty->size);
@@ -1477,17 +1433,14 @@ write_gvar_data(Relocation *cur, Initializer *init, Type *ty, char *buf, int off
 
 // Initializers for global variables are evaluated at compile-time and
 // embedded to .data section. This function serializes Initializer
-// objects to a flat byte array. It is a compile error if an
+// objects to a flat word array. It is a compile error if an
 // initializer list contains a non-constant expression.
 static void gvar_initializer(Token **rest, Token *tok, Obj *var) {
   Initializer *init = initializer(rest, tok, var->ty, &var->ty);
 
   Relocation head = {};
-  // Allocate 2 bytes per element so write_buf can store full 16-bit Virt16 words.
-  char *buf = calloc(2, var->ty->size);
-  write_gvar_data(&head, init, var->ty, buf, 0);
-  var->init_data = buf;
-  var->init_data_is_words = true;
+  var->init_data = calloc(var->ty->size, sizeof(uint16_t));
+  write_gvar_data(&head, init, var->ty, var->init_data, 0);
   var->rel = head.next;
 }
 
@@ -1501,7 +1454,7 @@ static bool is_typename(Token *tok) {
       "typedef", "enum", "static", "extern", "_Alignas", "signed", "unsigned",
       "const", "volatile", "auto", "register", "restrict", "__restrict",
       "__restrict__", "_Noreturn", "float", "double", "typeof", "inline",
-      "_Thread_local", "__thread", "_Atomic",
+      "_Thread_local", "__thread", "_Atomic", "__attribute__",
     };
 
     for (int i = 0; i < sizeof(kw) / sizeof(*kw); i++)
@@ -1522,7 +1475,7 @@ static Node *asm_stmt(Token **rest, Token *tok) {
   tok = skip(tok, "(");
   if (tok->kind != TK_STR || tok->ty->base->kind != TY_CHAR)
     error_tok(tok, "expected string literal");
-  node->asm_str = tok->str;
+  node->asm_str = host_string(tok);
   *rest = skip(tok->next, ")");
   return node;
 }
@@ -1830,32 +1783,47 @@ static int64_t eval(Node *node) {
 // Evaluate a given node as a constant expression.
 //
 // A constant expression is either just a number or ptr+n where ptr
-// is a pointer to a global variable and n is a postiive/negative
+// is a pointer to a global variable and n is a positive/negative
 // number. The latter form is accepted only as an initialization
 // expression for a global variable.
 static int64_t eval2(Node *node, char ***label) {
   add_type(node);
+  int64_t val = eval_raw(node, label);
+  Type *ty = node->ty;
 
-  if (is_flonum(node->ty))
-    return eval_double(node);
+  if (label && *label) {
+    if (ty->kind != TY_BOOL)
+      return val;
+    *label = NULL;
+    return 1;
+  }
+  if (ty->kind == TY_BOOL)
+    return val != 0;
+  if (ty->size == 1)
+    return ty->is_unsigned ? (uint16_t)val : (int16_t)val;
+  if (ty->size == 2)
+    return ty->is_unsigned ? (int64_t)(uint32_t)val : (int32_t)val;
+  return val;
+}
 
+static int64_t eval_raw(Node *node, char ***label) {
   switch (node->kind) {
   case ND_ADD:
     return eval2(node->lhs, label) + eval(node->rhs);
   case ND_SUB:
     return eval2(node->lhs, label) - eval(node->rhs);
   case ND_MUL:
-    return eval(node->lhs) * eval(node->rhs);
+    return (uint64_t)eval(node->lhs) * eval(node->rhs);
   case ND_DIV:
-    if (node->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) / eval(node->rhs);
-    return eval(node->lhs) / eval(node->rhs);
+  case ND_MOD: {
+    int64_t rhs = eval(node->rhs);
+    if (!rhs)
+      error_tok(node->tok, "division by zero");
+    int64_t lhs = eval(node->lhs);
+    return node->kind == ND_DIV ? lhs / rhs : lhs % rhs;
+  }
   case ND_NEG:
     return -eval(node->lhs);
-  case ND_MOD:
-    if (node->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) % eval(node->rhs);
-    return eval(node->lhs) % eval(node->rhs);
   case ND_BITAND:
     return eval(node->lhs) & eval(node->rhs);
   case ND_BITOR:
@@ -1863,22 +1831,22 @@ static int64_t eval2(Node *node, char ***label) {
   case ND_BITXOR:
     return eval(node->lhs) ^ eval(node->rhs);
   case ND_SHL:
-    return eval(node->lhs) << eval(node->rhs);
-  case ND_SHR:
-    if (node->ty->is_unsigned && node->ty->size == 8)
-      return (uint64_t)eval(node->lhs) >> eval(node->rhs);
-    return eval(node->lhs) >> eval(node->rhs);
+  case ND_SHR: {
+    int64_t lhs = eval(node->lhs);
+    uint64_t count = eval(node->rhs);
+    if (count >= 16 * node->ty->size)
+      return node->kind == ND_SHR && lhs < 0 ? -1 : 0;
+    if (node->kind == ND_SHL)
+      return (uint64_t)lhs << count;
+    return lhs >> count;
+  }
   case ND_EQ:
     return eval(node->lhs) == eval(node->rhs);
   case ND_NE:
     return eval(node->lhs) != eval(node->rhs);
   case ND_LT:
-    if (node->lhs->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) < eval(node->rhs);
     return eval(node->lhs) < eval(node->rhs);
   case ND_LE:
-    if (node->lhs->ty->is_unsigned)
-      return (uint64_t)eval(node->lhs) <= eval(node->rhs);
     return eval(node->lhs) <= eval(node->rhs);
   case ND_COND:
     return eval(node->cond) ? eval2(node->then, label) : eval2(node->els, label);
@@ -1892,20 +1860,13 @@ static int64_t eval2(Node *node, char ***label) {
     return eval(node->lhs) && eval(node->rhs);
   case ND_LOGOR:
     return eval(node->lhs) || eval(node->rhs);
-  case ND_CAST: {
-    int64_t val = eval2(node->lhs, label);
-    if (is_integer(node->ty)) {
-      switch (node->ty->size) {
-      case 1: return node->ty->is_unsigned ? (uint8_t)val : (int8_t)val;
-      case 2: return node->ty->is_unsigned ? (uint16_t)val : (int16_t)val;
-      case 4: return node->ty->is_unsigned ? (uint32_t)val : (int32_t)val;
-      }
-    }
-    return val;
-  }
+  case ND_CAST:
+    return eval2(node->lhs, label);
   case ND_ADDR:
     return eval_rval(node->lhs, label);
   case ND_LABEL_VAL:
+    if (!label)
+      error_tok(node->tok, "not a compile-time constant");
     *label = &node->unique_label;
     return 0;
   case ND_MEMBER:
@@ -1931,7 +1892,7 @@ static int64_t eval2(Node *node, char ***label) {
 static int64_t eval_rval(Node *node, char ***label) {
   switch (node->kind) {
   case ND_VAR:
-    if (node->var->is_local)
+    if (!label || node->var->is_local)
       error_tok(node->tok, "not a compile-time constant");
     *label = &node->var->name;
     return 0;
@@ -1951,7 +1912,7 @@ static bool is_const_expr(Node *node) {
   case ND_ADD:
   case ND_SUB:
   case ND_MUL:
-  case ND_DIV:
+  case ND_COMMA:
   case ND_BITAND:
   case ND_BITOR:
   case ND_BITXOR:
@@ -1964,12 +1925,13 @@ static bool is_const_expr(Node *node) {
   case ND_LOGAND:
   case ND_LOGOR:
     return is_const_expr(node->lhs) && is_const_expr(node->rhs);
+  case ND_DIV:
+  case ND_MOD:
+    return is_const_expr(node->lhs) && is_const_expr(node->rhs) && eval(node->rhs);
   case ND_COND:
     if (!is_const_expr(node->cond))
       return false;
     return is_const_expr(eval(node->cond) ? node->then : node->els);
-  case ND_COMMA:
-    return is_const_expr(node->rhs);
   case ND_NEG:
   case ND_NOT:
   case ND_BITNOT:
@@ -1987,39 +1949,11 @@ int64_t const_expr(Token **rest, Token *tok) {
   return eval(node);
 }
 
-static double eval_double(Node *node) {
-  add_type(node);
-
-  if (is_integer(node->ty)) {
-    if (node->ty->is_unsigned)
-      return (unsigned long)eval(node);
-    return eval(node);
-  }
-
-  switch (node->kind) {
-  case ND_ADD:
-    return eval_double(node->lhs) + eval_double(node->rhs);
-  case ND_SUB:
-    return eval_double(node->lhs) - eval_double(node->rhs);
-  case ND_MUL:
-    return eval_double(node->lhs) * eval_double(node->rhs);
-  case ND_DIV:
-    return eval_double(node->lhs) / eval_double(node->rhs);
-  case ND_NEG:
-    return -eval_double(node->lhs);
-  case ND_COND:
-    return eval_double(node->cond) ? eval_double(node->then) : eval_double(node->els);
-  case ND_COMMA:
-    return eval_double(node->rhs);
-  case ND_CAST:
-    if (is_flonum(node->lhs->ty))
-      return eval_double(node->lhs);
-    return eval(node->lhs);
-  case ND_NUM:
-    return node->fval;
-  }
-
-  error_tok(node->tok, "not a compile-time constant");
+bool const_value(Node *node, int64_t *value) {
+  if (!node || !is_const_expr(node))
+    return false;
+  *value = eval(node);
+  return true;
 }
 
 // Convert op= operators to expressions containing an assignment.
@@ -2057,67 +1991,8 @@ static Node *to_assign(Node *binary) {
     return new_binary(ND_COMMA, expr1, expr4, tok);
   }
 
-  // If A is an atomic type, Convert `A op= B` to
-  //
-  // ({
-  //   T1 *addr = &A; T2 val = (B); T1 old = *addr; T1 new;
-  //   do {
-  //    new = old op val;
-  //   } while (!atomic_compare_exchange_strong(addr, &old, new));
-  //   new;
-  // })
-  if (binary->lhs->ty->is_atomic) {
-    Node head = {};
-    Node *cur = &head;
-
-    Obj *addr = new_lvar("", pointer_to(binary->lhs->ty));
-    Obj *val = new_lvar("", binary->rhs->ty);
-    Obj *old = new_lvar("", binary->lhs->ty);
-    Obj *new = new_lvar("", binary->lhs->ty);
-
-    cur = cur->next =
-      new_unary(ND_EXPR_STMT,
-                new_binary(ND_ASSIGN, new_var_node(addr, tok),
-                           new_unary(ND_ADDR, binary->lhs, tok), tok),
-                tok);
-
-    cur = cur->next =
-      new_unary(ND_EXPR_STMT,
-                new_binary(ND_ASSIGN, new_var_node(val, tok), binary->rhs, tok),
-                tok);
-
-    cur = cur->next =
-      new_unary(ND_EXPR_STMT,
-                new_binary(ND_ASSIGN, new_var_node(old, tok),
-                           new_unary(ND_DEREF, new_var_node(addr, tok), tok), tok),
-                tok);
-
-    Node *loop = new_node(ND_DO, tok);
-    loop->brk_label = new_unique_name();
-    loop->cont_label = new_unique_name();
-
-    Node *body = new_binary(ND_ASSIGN,
-                            new_var_node(new, tok),
-                            new_binary(binary->kind, new_var_node(old, tok),
-                                       new_var_node(val, tok), tok),
-                            tok);
-
-    loop->then = new_node(ND_BLOCK, tok);
-    loop->then->body = new_unary(ND_EXPR_STMT, body, tok);
-
-    Node *cas = new_node(ND_CAS, tok);
-    cas->cas_addr = new_var_node(addr, tok);
-    cas->cas_old = new_unary(ND_ADDR, new_var_node(old, tok), tok);
-    cas->cas_new = new_var_node(new, tok);
-    loop->cond = new_unary(ND_NOT, cas, tok);
-
-    cur = cur->next = loop;
-    cur = cur->next = new_unary(ND_EXPR_STMT, new_var_node(new, tok), tok);
-
-    Node *node = new_node(ND_STMT_EXPR, tok);
-    node->body = head.next;
-    return node;
-  }
+  if (binary->lhs->kind == ND_VAR)
+    return new_binary(ND_ASSIGN, binary->lhs, binary, tok);
 
   // Convert `A op= B` to ``tmp = &A, *tmp = *tmp op B`.
   Obj *var = new_lvar("", pointer_to(binary->lhs->ty));
@@ -2345,6 +2220,18 @@ static Node *shift(Token **rest, Token *tok) {
 // so that p+n points to the location n elements (not bytes) ahead of p.
 // In other words, we need to scale an integer value before adding to a
 // pointer value. This function takes care of the scaling.
+static Node *scale_index(Type *base, Node *idx, Token *tok) {
+  if (!base || !is_integer(idx->ty))
+    error_tok(tok, "invalid operands");
+  if (idx->ty->kind == TY_LONG)
+    idx = new_cast(idx, ty_int);
+  if (base->kind == TY_VLA)
+    return new_binary(ND_MUL, idx, new_var_node(base->vla_size, tok), tok);
+  if (base->size == 1)
+    return idx;
+  return new_binary(ND_MUL, idx, new_num(base->size, tok), tok);
+}
+
 static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
   add_type(lhs);
   add_type(rhs);
@@ -2353,9 +2240,6 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_ADD, lhs, rhs, tok);
 
-  if (lhs->ty->base && rhs->ty->base)
-    error_tok(tok, "invalid operands");
-
   // Canonicalize `num + ptr` to `ptr + num`.
   if (!lhs->ty->base && rhs->ty->base) {
     Node *tmp = lhs;
@@ -2363,17 +2247,7 @@ static Node *new_add(Node *lhs, Node *rhs, Token *tok) {
     rhs = tmp;
   }
 
-  // VLA + num
-  if (lhs->ty->base->kind == TY_VLA) {
-    rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
-    return new_binary(ND_ADD, lhs, rhs, tok);
-  }
-
-  // ptr + num: scale index by element size (16-bit int, not long — pointers are 16-bit on Virt16).
-  // Skip the multiply entirely when element size is 1 (the common case).
-  if (lhs->ty->base->size != 1)
-    rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
-  return new_binary(ND_ADD, lhs, rhs, tok);
+  return new_binary(ND_ADD, lhs, scale_index(lhs->ty->base, rhs, tok), tok);
 }
 
 // Like `+`, `-` is overloaded for the pointer type.
@@ -2385,30 +2259,19 @@ static Node *new_sub(Node *lhs, Node *rhs, Token *tok) {
   if (is_numeric(lhs->ty) && is_numeric(rhs->ty))
     return new_binary(ND_SUB, lhs, rhs, tok);
 
-  // VLA + num
-  if (lhs->ty->base->kind == TY_VLA) {
-    rhs = new_binary(ND_MUL, rhs, new_var_node(lhs->ty->base->vla_size, tok), tok);
-    add_type(rhs);
-    Node *node = new_binary(ND_SUB, lhs, rhs, tok);
-    node->ty = lhs->ty;
-    return node;
-  }
-
-  // ptr - num: scale index by element size (16-bit, skip multiply when size is 1).
-  if (lhs->ty->base && is_integer(rhs->ty)) {
-    if (lhs->ty->base->size != 1)
-      rhs = new_binary(ND_MUL, rhs, new_num(lhs->ty->base->size, tok), tok);
-    add_type(rhs);
-    Node *node = new_binary(ND_SUB, lhs, rhs, tok);
-    node->ty = lhs->ty;
-    return node;
-  }
+  if (is_integer(rhs->ty))
+    return new_binary(ND_SUB, lhs, scale_index(lhs->ty->base, rhs, tok), tok);
 
   // ptr - ptr, which returns how many elements are between the two.
   if (lhs->ty->base && rhs->ty->base) {
     Node *node = new_binary(ND_SUB, lhs, rhs, tok);
-    node->ty = ty_long;
-    return new_binary(ND_DIV, node, new_num(lhs->ty->base->size, tok), tok);
+    node->ty = ty_int;
+    Type *base = lhs->ty->base;
+    if (base->kind == TY_VLA)
+      return new_binary(ND_DIV, node, new_cast(new_var_node(base->vla_size, tok), ty_int), tok);
+    if (base->size == 1)
+      return node;
+    return new_binary(ND_DIV, node, new_num(base->size, tok), tok);
   }
 
   error_tok(tok, "invalid operands");
@@ -2488,8 +2351,13 @@ static Node *cast(Token **rest, Token *tok) {
 //       | "&&" ident
 //       | postfix
 static Node *unary(Token **rest, Token *tok) {
-  if (equal(tok, "+"))
-    return cast(rest, tok->next);
+  if (equal(tok, "+")) {
+    Node *node = cast(rest, tok->next);
+    add_type(node);
+    if (!is_integer(node->ty))
+      error_tok(tok, "invalid operand to unary +");
+    return new_cast(node, integer_promotion(node->ty));
+  }
 
   if (equal(tok, "-"))
     return new_unary(ND_NEG, cast(rest, tok->next), tok);
@@ -2578,6 +2446,10 @@ static void struct_members(Token **rest, Token *tok, Type *ty) {
       if (consume(&tok, tok, ":")) {
         mem->is_bitfield = true;
         mem->bit_width = const_expr(&tok, tok);
+        if (mem->bit_width < 0 || mem->bit_width > 16)
+          error_tok(tok, "Virt16 bitfields must fit in one word");
+        if (mem->name && !mem->bit_width)
+          error_tok(mem->name, "named bitfield cannot have zero width");
       }
 
       cur = cur->next = mem;
@@ -2690,27 +2562,25 @@ static Type *struct_decl(Token **rest, Token *tok) {
     if (mem->is_bitfield && mem->bit_width == 0) {
       // Zero-width anonymous bitfield has a special meaning.
       // It affects only alignment.
-      bits = align_to(bits, mem->ty->size * 8);
+      bits = align_to(bits, 16);
     } else if (mem->is_bitfield) {
-      int sz = mem->ty->size;
-      if (bits / (sz * 8) != (bits + mem->bit_width - 1) / (sz * 8))
-        bits = align_to(bits, sz * 8);
+      if (bits % 16 + mem->bit_width > 16)
+        bits = align_to(bits, 16);
 
-      mem->offset = align_down(bits / 8, sz);
-      mem->bit_offset = bits % (sz * 8);
+      mem->offset = bits / 16;
+      mem->bit_offset = bits % 16;
       bits += mem->bit_width;
     } else {
-      if (!ty->is_packed)
-        bits = align_to(bits, mem->align * 8);
-      mem->offset = bits / 8;
-      bits += mem->ty->size * 8;
+      bits = align_to(bits, ty->is_packed ? 16 : mem->align * 16);
+      mem->offset = bits / 16;
+      bits += mem->ty->size * 16;
     }
 
     if (!ty->is_packed && ty->align < mem->align)
       ty->align = mem->align;
   }
 
-  ty->size = align_to(bits, ty->align * 8) / 8;
+  ty->size = align_to(bits, ty->align * 16) / 16;
   return ty;
 }
 
@@ -2747,7 +2617,7 @@ static Member *get_struct_member(Type *ty, Token *tok) {
     }
 
     // Regular struct member
-    if (mem->name->len == tok->len &&
+    if (mem->name && mem->name->len == tok->len &&
         !strncmp(mem->name->loc, tok->loc, tok->len))
       return mem;
   }
@@ -2893,17 +2763,19 @@ static Node *funcall(Token **rest, Token *tok, Node *fn) {
     Node *arg = assign(&tok, tok);
     add_type(arg);
 
-    if (!param_ty && !ty->is_variadic)
+    if (!param_ty && !ty->is_variadic && !ty->is_oldstyle)
       error_tok(tok, "too many arguments");
 
     if (param_ty) {
       if (param_ty->kind != TY_STRUCT && param_ty->kind != TY_UNION)
         arg = new_cast(arg, param_ty);
       param_ty = param_ty->next;
-    } else if (arg->ty->kind == TY_FLOAT) {
-      // If parameter type is omitted (e.g. in "..."), float
-      // arguments are promoted to double.
-      arg = new_cast(arg, ty_double);
+    } else if (arg->ty->kind == TY_ARRAY || arg->ty->kind == TY_VLA) {
+      arg = new_cast(arg, pointer_to(arg->ty->base));
+    } else if (arg->ty->kind == TY_FUNC) {
+      arg = new_cast(arg, pointer_to(arg->ty));
+    } else if (integer_promotion(arg->ty) != arg->ty) {
+      arg = new_cast(arg, integer_promotion(arg->ty));
     }
 
     cur = cur->next = arg;
@@ -3011,7 +2883,7 @@ static Node *primary(Token **rest, Token *tok) {
       return new_binary(ND_COMMA, lhs, rhs, tok);
     }
 
-    return new_ulong(ty->size, start);
+    return new_uint(ty->size, start);
   }
 
   if (equal(tok, "sizeof")) {
@@ -3019,19 +2891,19 @@ static Node *primary(Token **rest, Token *tok) {
     add_type(node);
     if (node->ty->kind == TY_VLA)
       return new_var_node(node->ty->vla_size, tok);
-    return new_ulong(node->ty->size, tok);
+    return new_uint(node->ty->size, tok);
   }
 
   if (equal(tok, "_Alignof") && equal(tok->next, "(") && is_typename(tok->next->next)) {
     Type *ty = typename(&tok, tok->next->next);
     *rest = skip(tok, ")");
-    return new_ulong(ty->align, tok);
+    return new_uint(ty->align, tok);
   }
 
   if (equal(tok, "_Alignof")) {
     Node *node = unary(rest, tok->next);
     add_type(node);
-    return new_ulong(node->ty->align, tok);
+    return new_uint(node->ty->align, tok);
   }
 
   if (equal(tok, "_Generic"))
@@ -3085,7 +2957,7 @@ static Node *primary(Token **rest, Token *tok) {
     VarScope *sc = find_var(tok);
     *rest = tok->next;
 
-    // For "static inline" function
+    // References outside functions are roots of the call graph.
     if (sc && sc->var && sc->var->is_function) {
       if (current_fn)
         strarray_push(&current_fn->refs, sc->var->name);
@@ -3112,14 +2984,10 @@ static Node *primary(Token **rest, Token *tok) {
   }
 
   if (tok->kind == TK_NUM) {
-    Node *node;
-    if (is_flonum(tok->ty)) {
-      node = new_node(ND_NUM, tok);
-      node->fval = tok->fval;
-    } else {
-      node = new_num(tok->val, tok);
-    }
+    if (is_flonum(tok->ty))
+      error_tok(tok, "floating point is not supported on Virt16");
 
+    Node *node = new_num(tok->val, tok);
     node->ty = tok->ty;
     *rest = tok->next;
     return node;
@@ -3199,6 +3067,8 @@ static void mark_live(Obj *var) {
 
 static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   Type *ty = declarator(&tok, tok, basety);
+  if (equal(tok, "__attribute__"))
+    tok = interrupt_attribute(tok, attr);
   if (!ty->name)
     error_tok(ty->name_pos, "function name omitted");
   char *name_str = get_ident(ty->name);
@@ -3206,12 +3076,14 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   Obj *fn = find_func(name_str);
   if (fn) {
     // Redeclaration
-    if (!fn->is_function)
-      error_tok(tok, "redeclared as a different kind of symbol");
+    if (!is_compatible(fn->ty, ty))
+      error_tok(ty->name, "conflicting types for %s", name_str);
     if (fn->is_definition && equal(tok, "{"))
       error_tok(tok, "redefinition of %s", name_str);
     if (!fn->is_static && attr->is_static)
       error_tok(tok, "static declaration follows a non-static declaration");
+    if (equal(tok, "{") || (!fn->is_definition && !ty->is_oldstyle))
+      fn->ty = ty;
     fn->is_definition = fn->is_definition || equal(tok, "{");
   } else {
     fn = new_gvar(name_str, ty);
@@ -3221,7 +3093,10 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
     fn->is_inline = attr->is_inline;
   }
 
-  fn->is_root = !(fn->is_static && fn->is_inline);
+  fn->is_interrupt |= attr->is_interrupt;
+  if (fn->is_interrupt && (ty->return_ty->kind != TY_VOID || ty->params || ty->is_variadic))
+    error_tok(ty->name, "interrupt handler must return void and take no arguments");
+  fn->is_root |= !fn->is_static || fn->is_interrupt;
 
   if (consume(&tok, tok, ";"))
     return tok;
@@ -3234,31 +3109,34 @@ static Token *function(Token *tok, Type *basety, VarAttr *attr) {
   // A buffer for a struct/union return value is passed
   // as the hidden first parameter.
   Type *rty = ty->return_ty;
-  if ((rty->kind == TY_STRUCT || rty->kind == TY_UNION) && rty->size > 16)
+  if (rty->kind == TY_STRUCT || rty->kind == TY_UNION)
     new_lvar("", pointer_to(rty));
 
   fn->params = locals;
 
   if (ty->is_variadic)
-    fn->va_area = new_lvar("__va_area__", array_of(ty_char, 136));
-  fn->alloca_bottom = new_lvar("__alloca_size__", pointer_to(ty_char));
+    fn->va_area = new_lvar("__va_area__", pointer_to(ty_char));
 
   tok = skip(tok, "{");
 
   // [https://www.sigbus.info/n1570#6.4.2.2p1] "__func__" is
   // automatically defined as a local variable containing the
   // current function name.
-  push_scope("__func__")->var =
-    new_string_literal(fn->name, array_of(ty_char, strlen(fn->name) + 1));
+  int len = strlen(fn->name) + 1;
+  Obj *name = new_anon_gvar(array_of(ty_char, len));
+  name->init_data = calloc(len, sizeof(uint16_t));
+  for (int i = 0; i < len; i++)
+    name->init_data[i] = (unsigned char)fn->name[i];
+  push_scope("__func__")->var = name;
 
   // [GNU] __FUNCTION__ is yet another name of __func__.
-  push_scope("__FUNCTION__")->var =
-    new_string_literal(fn->name, array_of(ty_char, strlen(fn->name) + 1));
+  push_scope("__FUNCTION__")->var = name;
 
   fn->body = compound_stmt(&tok, tok);
   fn->locals = locals;
   leave_scope();
   resolve_goto_labels();
+  current_fn = NULL;
   return tok;
 }
 
@@ -3281,9 +3159,10 @@ static Token *global_variable(Token *tok, Type *basety, VarAttr *attr) {
     if (attr->align)
       var->align = attr->align;
 
-    if (equal(tok, "="))
+    if (equal(tok, "=")) {
+      var->is_definition = true;
       gvar_initializer(&tok, tok->next, var);
-    else if (!attr->is_extern && !attr->is_tls)
+    } else if (!attr->is_extern && !attr->is_tls)
       var->is_tentative = true;
   }
   return tok;
@@ -3302,25 +3181,29 @@ static bool is_function(Token *tok) {
 
 // Remove redundant tentative definitions.
 static void scan_globals(void) {
+  // Prefer an initialized definition, then the largest tentative one.
+  HashMap defs = {};
+  for (Obj *var = globals; var; var = var->next) {
+    Obj *prev = hashmap_get(&defs, var->name);
+    if (prev && !is_compatible(prev->ty, var->ty))
+      error("conflicting types for %s", var->name);
+    if (prev && prev->is_definition && var->is_definition &&
+        !prev->is_tentative && !var->is_tentative)
+      error("redefinition of %s", var->name);
+    if (!prev || !prev->is_definition ||
+        (var->is_definition && (!var->is_tentative ||
+         (prev->is_tentative && prev->ty->size < var->ty->size))))
+      hashmap_put(&defs, var->name, var);
+  }
+
   Obj head;
   Obj *cur = &head;
-
   for (Obj *var = globals; var; var = var->next) {
-    if (!var->is_tentative) {
-      cur = cur->next = var;
+    if (var->is_tentative && hashmap_get(&defs, var->name) != var)
       continue;
-    }
-
-    // Find another definition of the same identifier.
-    Obj *var2 = globals;
-    for (; var2; var2 = var2->next)
-      if (var != var2 && var2->is_definition && !strcmp(var->name, var2->name))
-        break;
-
-    // If there's another definition, the tentative definition
-    // is redundant
-    if (!var2)
-      cur = cur->next = var;
+    if (var->is_tentative && var->ty->kind == TY_ARRAY && var->ty->array_len < 0)
+      var->ty = array_of(var->ty->base, 1);
+    cur = cur->next = var;
   }
 
   cur->next = NULL;
@@ -3331,6 +3214,7 @@ static void declare_builtin_functions(void) {
   Type *ty = func_type(pointer_to(ty_void));
   ty->params = copy_type(ty_int);
   builtin_alloca = new_gvar("alloca", ty);
+  builtin_alloca->is_function = true;
   builtin_alloca->is_definition = false;
 }
 
@@ -3359,9 +3243,15 @@ Obj *parse(Token *tok) {
     tok = global_variable(tok, basety, &attr);
   }
 
-  for (Obj *var = globals; var; var = var->next)
+  for (Obj *var = globals; var; var = var->next) {
     if (var->is_root)
       mark_live(var);
+    for (Relocation *rel = var->rel; rel; rel = rel->next) {
+      Obj *fn = find_func(*rel->label);
+      if (fn)
+        mark_live(fn);
+    }
+  }
 
   // Remove redundant tentative definitions.
   scan_globals();
