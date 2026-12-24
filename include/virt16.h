@@ -129,7 +129,6 @@ static int __place_3100__font[384] = {
 #define VIRT16_IN_STATUS VIRT16_MMIO(0xff06)
 #define VIRT16_UART_TX   VIRT16_MMIO(0xff07)
 #define VIRT16_UART_STATUS VIRT16_MMIO(0xff08)
-#define VIRT16_UART_CTRL VIRT16_MMIO(0xff09)
 
 // Mark handlers with VIRT16_ISR and return normally; the compiler emits RETI.
 #define VIRT16_ISR __attribute__((interrupt))
@@ -180,8 +179,9 @@ static void virt16_scroll() {
 // Handles '\n' for newlines. Scrolls when the last row is exceeded.
 static void virt16_putchar(int c) {
     int *buf = (int *)VIRT16_CON_ADDR;
-    if (VIRT16_UART_CTRL & 1)
-        virt16_uart_putchar(c);
+#ifdef VIRT16_CONSOLE_UART
+    virt16_uart_putchar(c);
+#endif
     if (_con_row >= VIRT16_ROWS) {
         virt16_scroll();
         _con_row = VIRT16_ROWS - 1;

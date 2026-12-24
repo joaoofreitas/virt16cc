@@ -8,9 +8,10 @@ With this checkout at `virt16/virt16cc`, from the Virt16 root:
 
 ```sh
 make -C virt16cc
+cargo build --manifest-path virt16as/Cargo.toml
 cd programs
 ../virt16cc/chibicc c_test.c -o c_test_gen.asm
-python3 ../assembler/assemble.py c_test_gen.asm
+../tools/bin/virt16as c_test_gen.asm
 ```
 
 Load `programs/build/c_test_gen.bin` in the VM. Run `make test` from the
@@ -22,8 +23,29 @@ Use `#include <virt16.h>` for console and memory-mapped I/O. Build one
 translation unit with `main`; there is no linker, libc, floating-point or
 atomic support. See [LICENSE](LICENSE) for the upstream license.
 
-`virt16_uart_putchar(c)` transmits the low byte. Set bit 0 of
-`VIRT16_UART_CTRL` to also mirror console print calls to UART.
+### Console and UART output
+
+Console and UART output are independent. Choose the destination in your C
+program; call both helpers to send a character to both:
+
+```c
+#include <virt16.h>
+
+int main(void) {
+    virt16_putchar('A');      // console
+    virt16_uart_putchar('A'); // UART
+    return 0;
+}
+```
+
+`virt16_uart_putchar` waits for the transmit-ready status and sends the low
+8 bits. The VM's UART writes them to standard output; it is always ready and
+does not model baud rate or receive. Other implementations may behave
+differently. Programs that relied on automatic console mirroring must be
+updated and recompiled to send to UART explicitly. Alternatively, define
+`VIRT16_CONSOLE_UART` before including `<virt16.h>` to send all console helper
+output to UART as well. This is a per-program compile-time setting; it does not
+change the UART hardware interface.
 
 ### Target conventions and limits
 
