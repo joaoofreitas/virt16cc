@@ -7,6 +7,7 @@ typedef enum {
 StringArray include_paths;
 bool opt_fcommon = true;
 bool opt_fpic;
+bool math_extended;
 
 static FileType opt_x;
 static StringArray opt_include;
@@ -29,7 +30,7 @@ static char *output_file;
 static StringArray input_paths;
 
 static void usage(int status) {
-  fprintf(stderr, "chibicc [ -o <path> ] <file>\n");
+  fprintf(stderr, "chibicc [-mvirt16b|-mvirt16b-m] [ -o <path> ] <file>\n");
   exit(status);
 }
 
@@ -132,6 +133,11 @@ static void parse_args(int argc, char **argv) {
 
     if (!strcmp(argv[i], "-S") || !strcmp(argv[i], "-c"))
       continue;
+
+    if (!strcmp(argv[i], "-mvirt16b") || !strcmp(argv[i], "-mvirt16b-m")) {
+      math_extended = !strcmp(argv[i], "-mvirt16b-m");
+      continue;
+    }
 
     if (!strcmp(argv[i], "-fcommon")) {
       opt_fcommon = true;

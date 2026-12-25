@@ -17,6 +17,11 @@ cd programs
 Load `programs/build/c_test_gen.bin` in the VM. Run `make test` from the
 compiler directory to test the compiler and examples on the headless VM.
 
+The compiler defaults to `-mvirt16b`; pass `-mvirt16b-m` to use the math
+extension. This emits hardware operations for 16-bit multiplication, division
+and remainder, and 32-bit multiplication; 32-bit division remains in software.
+Recompile existing programs with the option to use the extension.
+
 This fork targets a freestanding, word-addressed machine. `char`, `short`,
 `int` and pointers are 16 bits; `long` and `long long` are 32 bits.
 Use `#include <virt16.h>` for console and memory-mapped I/O. Build one

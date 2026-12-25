@@ -464,4 +464,5 @@ bool file_exists(char *path);
 extern StringArray include_paths;
 extern bool opt_fpic;
 extern bool opt_fcommon;
+extern bool math_extended;
 extern char *base_file;

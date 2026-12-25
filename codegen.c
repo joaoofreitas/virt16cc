@@ -573,13 +573,27 @@ static void gen_expr(Node *node) {
             println("    SUB R0, R1, R0");
         return;
     case ND_MUL:
-        if (op_is_long)
+        if (math_extended && op_is_long) {
+            println("    MULHU R4, R2, R0");
+            println("    MUL R5, R2, R1");
+            println("    ADD R4, R4, R5");
+            println("    MUL R5, R3, R0");
+            println("    ADD R1, R4, R5");
+            println("    MUL R0, R2, R0");
+        } else if (math_extended)
+            println("    MUL R0, R1, R0");
+        else if (op_is_long)
             call_runtime("mul32");
         else
             call_runtime("mul16");
         return;
     case ND_DIV:
     case ND_MOD:
+        if (math_extended && !op_is_long) {
+            char *op = node->kind == ND_DIV ? "DIV" : "REM";
+            println("    %s%s R0, R1, R0", op, node->ty->is_unsigned ? "U" : "");
+            return;
+        }
         if (node->ty->is_unsigned)
             call_runtime(op_is_long ? "udiv32" : "udiv16");
         else
