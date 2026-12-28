@@ -25,7 +25,7 @@ Recompile existing programs with the option to use the extension.
 This fork targets a freestanding, word-addressed machine. `char`, `short`,
 `int` and pointers are 16 bits; `long` and `long long` are 32 bits.
 Use `#include <virt16.h>` for console and memory-mapped I/O. Build one
-translation unit with `main`; there is no linker, libc, floating-point or
+translation unit with `main`; there is no linker, full libc, floating-point or
 atomic support. See [LICENSE](LICENSE) for the upstream license.
 
 ### Console and UART output
@@ -51,6 +51,20 @@ updated and recompiled to send to UART explicitly. Alternatively, define
 `VIRT16_CONSOLE_UART` before including `<virt16.h>` to send all console helper
 output to UART as well. This is a per-program compile-time setting; it does not
 change the UART hardware interface.
+
+### Formatted output
+
+Include `<stdio.h>` to use `printf`, which writes to the console through
+`virt16_putchar` and follows the `VIRT16_CONSOLE_UART` option. It returns the
+number of characters written, or -1 for an unsupported format or a count
+above 32767. Output already written before an error is not undone.
+
+Supported conversions are `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%c`, `%s`
+and `%%`. Integer conversions also accept `l` for `long`, a decimal field
+width, and `0` padding (for example `%05ld`). Strings accept a decimal field
+width and precision, such as `%8.3s`. Other flags, dynamic widths, numeric
+precision, other length modifiers and floating-point conversions are not
+supported.
 
 ### Target conventions and limits
 

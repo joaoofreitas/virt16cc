@@ -104,43 +104,45 @@ static bool run(virt16 &vm, std::string_view name)
                (vm.memory[vm.pc] >> 11) == 0x19 && console(vm, 15, "n=100: 3.151491");
     }
     if (name == "mandelbrot") {
-        auto frame = [&vm](unsigned short base) {
+        std::array<unsigned short, 384> font;
+        std::copy_n(vm.memory + 0x3100, font.size(), font.begin());
+        auto frame = [&vm, &font](unsigned short base) {
             for (int batch = 0; batch < 40000 && vm.is_running(); ++batch) {
                 vm.run_for_steps(10000);
                 if (vm.memory[IO_DISP] == base)
-                    return true;
+                    return std::equal(font.begin(), font.end(), vm.memory + 0x3100);
             }
             return false;
         };
-        if (!frame(0x3400) || vm.memory[0x3400] != 0x0250 ||
-            vm.memory[0x3400 + 16 * 32 + 20] != 0 ||
-            vm.memory[0x3400 + 16 * 32 + 28] != 0x0490)
+        if (!frame(0x3c00) || vm.memory[0x3c00] != 0x0250 ||
+            vm.memory[0x3c00 + 16 * 32 + 20] != 0 ||
+            vm.memory[0x3c00 + 16 * 32 + 28] != 0x0490)
             return false;
         std::array<unsigned short, 1024> initial;
-        std::copy_n(vm.memory + 0x3400, initial.size(), initial.begin());
+        std::copy_n(vm.memory + 0x3c00, initial.size(), initial.begin());
         vm.input(4);
-        if (!frame(0x3000) || std::equal(initial.begin(), initial.end(), vm.memory + 0x3000))
+        if (!frame(0x3800) || std::equal(initial.begin(), initial.end(), vm.memory + 0x3800))
             return false;
         vm.input(6);
-        if (!frame(0x3400) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3400))
+        if (!frame(0x3c00) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3c00))
             return false;
         vm.input(5);
-        if (!frame(0x3000) || std::equal(initial.begin(), initial.end(), vm.memory + 0x3000))
+        if (!frame(0x3800) || std::equal(initial.begin(), initial.end(), vm.memory + 0x3800))
             return false;
         vm.input(0);
-        if (!frame(0x3400) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3400))
+        if (!frame(0x3c00) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3c00))
             return false;
         vm.input(2);
-        if (!frame(0x3000) || std::equal(initial.begin(), initial.end(), vm.memory + 0x3000))
+        if (!frame(0x3800) || std::equal(initial.begin(), initial.end(), vm.memory + 0x3800))
             return false;
         vm.input(8);
-        if (!frame(0x3400) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3400))
+        if (!frame(0x3c00) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3c00))
             return false;
         vm.input(5);
-        if (!frame(0x3000))
+        if (!frame(0x3800))
             return false;
         vm.input(15);
-        if (!frame(0x3400) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3400))
+        if (!frame(0x3c00) || !std::equal(initial.begin(), initial.end(), vm.memory + 0x3c00))
             return false;
         vm.input(4);
         for (int n = 0; n < 1000 && vm.is_running() && (vm.memory[IO_IN_STATUS] & 1); ++n)
@@ -148,10 +150,10 @@ static bool run(virt16 &vm, std::string_view name)
         if (vm.memory[IO_IN_STATUS] & 1)
             return false;
         vm.run_for_steps(10000);
-        if (!vm.is_running() || vm.memory[IO_DISP] != 0x3400)
+        if (!vm.is_running() || vm.memory[IO_DISP] != 0x3c00)
             return false;
         vm.input(6);
-        return frame(0x3000) && std::equal(initial.begin(), initial.end(), vm.memory + 0x3000) &&
+        return frame(0x3800) && std::equal(initial.begin(), initial.end(), vm.memory + 0x3800) &&
                !(vm.memory[IO_IN_STATUS] & 1);
     }
     if (name == "cube_c") {
@@ -206,6 +208,11 @@ static bool run(virt16 &vm, std::string_view name)
         return preserves_context(vm);
     if (name == "hello_c")
         return console(vm, 0, "Hello from C!") && console(vm, 1, "fib(10) = 55");
+    if (name == "printf_demo")
+        return console(vm, 0, "int=-123") && console(vm, 1, "uint=65535") &&
+               console(vm, 2, "hex=BEEF") && console(vm, 3, "oct=777") &&
+               console(vm, 4, "long=-123456") && console(vm, 5, "str=     Vir") &&
+               console(vm, 6, "char=A %");
     if (name == "long_demo")
         return console(vm, 0, "1000*200=200000") && console(vm, 1, "30k+40k=70000") &&
                console(vm, 2, "0-1=-1") && console(vm, 3, "neg<0 OK") &&

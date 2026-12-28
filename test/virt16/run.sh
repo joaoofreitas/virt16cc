@@ -8,7 +8,7 @@ vm=../virt16vm/src/vm
 TMPDIR="$PWD/$work" ${CXX:-c++} -std=c++17 -O2 -I"$vm" test/virt16/runner.cpp "$vm/virt16.cpp" -o "$work/runner"
 
 assembler="$PWD/../tools/bin/virt16as"
-for source in test/virt16/*.c ../programs/hello_c.c ../programs/long_demo.c ../programs/c_test.c ../programs/fib.c ../programs/cube_c.c ../programs/mandelbrot.c ../programs/pi.c; do
+for source in test/virt16/*.c ../programs/hello_c.c ../programs/long_demo.c ../programs/c_test.c ../programs/fib.c ../programs/cube_c.c ../programs/mandelbrot.c ../programs/pi.c ../programs/printf_demo.c; do
     name=$(basename "$source" .c)
     for target in -mvirt16b -mvirt16b-m; do
     echo "Testing $source ($target)"
@@ -26,7 +26,7 @@ for source in test/virt16/*.c ../programs/hello_c.c ../programs/long_demo.c ../p
             cmp uart.expected uart.out
         elif [ "$name" = uart_console ]; then
             ./runner "build/$name.bin" "$name" >uart.out
-            printf 'Hi\n42' >uart.expected
+            printf 'Hi\n42 002a' >uart.expected
             cmp uart.expected uart.out
         elif [ "$name" = pi ]; then
             ./runner "build/$name.bin" "$name" >pi.out
