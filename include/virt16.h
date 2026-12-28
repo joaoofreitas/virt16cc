@@ -1,12 +1,13 @@
 // virt16.h — Virt16 VM hardware definitions and console I/O helpers
 //
 // Memory map:
-//   0x2900–0x29FF  Console character buffer (16×16 = 256 words, one ASCII code per cell)
-//   0x3100–0x327F  Font glyph data (4 words per glyph, ASCII 32–127)
+//   0x2900–0x29FF  Default console buffer (16×16 = 256 words, one ASCII code per cell)
+//   0x3100–0x327F  Default font glyph data (4 words per glyph, ASCII 32–127)
 //
 // Usage: #include "virt16.h" — that's it. The font is a static global placed
-// at 0x3100 automatically. To use a different font, overwrite memory starting
-// at 0x3100 before calling any print functions.
+// at 0x3100 automatically. To use a different font, point VIRT16_FONT at it.
+// To move the console, point VIRT16_CON at a 256-word buffer; the print
+// functions follow it.
 
 #ifndef VIRT16_H
 #define VIRT16_H
@@ -14,7 +15,6 @@
 // Console dimensions.
 #define VIRT16_COLS 16
 #define VIRT16_ROWS 16
-#define VIRT16_CON_ADDR 0x2900
 
 // 8×8 bitmap font for ASCII 32-127 (96 glyphs × 4 words each = 384 words).
 // Two scan-lines are packed per word: high byte = top row, low byte = bottom row.
@@ -129,6 +129,8 @@ static int __place_3100__font[384] = {
 #define VIRT16_IN_STATUS VIRT16_MMIO(0xff06)
 #define VIRT16_UART_TX   VIRT16_MMIO(0xff07)
 #define VIRT16_UART_STATUS VIRT16_MMIO(0xff08)
+#define VIRT16_CON       VIRT16_MMIO(0xff09)
+#define VIRT16_FONT      VIRT16_MMIO(0xff0a)
 
 // Mark handlers with VIRT16_ISR and return normally; the compiler emits RETI.
 #define VIRT16_ISR __attribute__((interrupt))
@@ -154,7 +156,7 @@ static void virt16_uart_putchar(unsigned int c) {
 
 // Clear the console buffer and reset the cursor.
 static void virt16_clear() {
-    int *buf = (int *)VIRT16_CON_ADDR;
+    int *buf = (int *)VIRT16_CON;
     int i;
     for (i = 0; i < VIRT16_COLS * VIRT16_ROWS; i = i + 1)
         buf[i] = 0;
@@ -165,7 +167,7 @@ static void virt16_clear() {
 // Scroll the console up by one row: copy rows 1..ROWS-1 to 0..ROWS-2,
 // then clear the last row.
 static void virt16_scroll() {
-    int *buf = (int *)VIRT16_CON_ADDR;
+    int *buf = (int *)VIRT16_CON;
     int r;
     int c;
     for (r = 0; r < VIRT16_ROWS - 1; r = r + 1)
@@ -178,7 +180,7 @@ static void virt16_scroll() {
 // Write one character to the console at the current cursor position.
 // Handles '\n' for newlines. Scrolls when the last row is exceeded.
 static void virt16_putchar(int c) {
-    int *buf = (int *)VIRT16_CON_ADDR;
+    int *buf = (int *)VIRT16_CON;
 #ifdef VIRT16_CONSOLE_UART
     virt16_uart_putchar(c);
 #endif
