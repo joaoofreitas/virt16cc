@@ -66,6 +66,43 @@ width and precision, such as `%8.3s`. Other flags, dynamic widths, numeric
 precision, other length modifiers and floating-point conversions are not
 supported.
 
+### Memory and strings
+
+`<stdlib.h>` provides `malloc`, `free`, `calloc`, `realloc`, `strtol`,
+`strtoul`, `atoi` and `atol`. The conversion functions set `errno` to
+`ERANGE` on overflow and `EINVAL` for an invalid base; successful conversions
+do not clear it. Include `<errno.h>` to inspect it.
+
+Including `<stdlib.h>` reserves a heap of 2,048 words (4 KiB) in global
+memory. Define `VIRT16_HEAP_WORDS` before including it to choose a size from
+2 to 32,767 words. Allocations use first fit; freed adjacent blocks are
+combined. `malloc(0)` and `calloc` with a zero size return null, as does a
+failed allocation. `realloc(p, 0)` frees `p` and returns null. Allocation is
+not reentrant and must not be used concurrently from interrupt handlers.
+The compiler reserves the pool against other globals, but does not check
+total stack usage: a stack overflow can still corrupt the heap.
+
+`<string.h>` provides `memcpy`, `memmove`, `memset`, `memcmp`, `memchr`,
+`strlen`, `strcmp`, `strncmp`, `strcpy`, `strncpy`, `strcat`, `strncat`,
+`strchr`, `strrchr` and `strstr`. Sizes count 16-bit C bytes, not 8-bit
+host bytes.
+
+```c
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+int main(void) {
+    char *message = malloc(16 * sizeof(*message));
+    if (!message)
+        return 1;
+    strcpy(message, "Hello Virt16");
+    printf("%s\n", message);
+    free(message);
+    return 0;
+}
+```
+
 ### Target conventions and limits
 
 - `sizeof` and addresses count 16-bit words. Two-word values store the low
