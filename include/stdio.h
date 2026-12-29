@@ -1,11 +1,11 @@
-#ifndef __STDIO_H
-#define __STDIO_H
+#ifndef __stdio_h
+#define __stdio_h
 
 #include <stdarg.h>
 #include <stddef.h>
 #include <virt16.h>
 
-#define EOF (-1)
+#define eof (-1)
 
 struct __virt16_format_output {
     char *buffer;
