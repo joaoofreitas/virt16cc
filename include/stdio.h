@@ -2,13 +2,27 @@
 #define __STDIO_H
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <virt16.h>
 
-static int printf(const char *format, ...) {
-    va_list ap;
-    unsigned long count = 0;
-    va_start(ap, format);
+#define EOF (-1)
 
+struct __virt16_format_output {
+    char *buffer;
+    size_t size;
+    unsigned long count;
+    int console;
+};
+
+static void __virt16_format_putchar(struct __virt16_format_output *out, int c) {
+    if (out->console)
+        virt16_putchar(c);
+    else if (out->size && out->count < out->size - 1)
+        out->buffer[(size_t)out->count] = c;
+    ++out->count;
+}
+
+static int __virt16_vformat(struct __virt16_format_output *out, const char *format, va_list ap) {
     while (*format) {
         int width = 0;
         int precision = -1;
@@ -20,8 +34,7 @@ static int printf(const char *format, ...) {
         const char *text = digits;
 
         if (*format != '%') {
-            virt16_putchar(*format++);
-            ++count;
+            __virt16_format_putchar(out, *format++);
             continue;
         }
         ++format;
@@ -31,10 +44,8 @@ static int printf(const char *format, ...) {
         }
         while (*format >= '0' && *format <= '9') {
             int digit = *format++ - '0';
-            if (width > 3276 || (width == 3276 && digit > 7)) {
-                va_end(ap);
+            if (width > 3276 || (width == 3276 && digit > 7))
                 return -1;
-            }
             width = width * 10 + digit;
         }
         if (*format == '.') {
@@ -42,10 +53,8 @@ static int printf(const char *format, ...) {
             ++format;
             while (*format >= '0' && *format <= '9') {
                 int digit = *format++ - '0';
-                if (precision > 3276 || (precision == 3276 && digit > 7)) {
-                    va_end(ap);
+                if (precision > 3276 || (precision == 3276 && digit > 7))
                     return -1;
-                }
                 precision = precision * 10 + digit;
             }
         }
@@ -59,10 +68,8 @@ static int printf(const char *format, ...) {
             spec == 'x' || spec == 'X' || spec == 'o') {
             unsigned long value;
             int base = spec == 'o' ? 8 : (spec == 'x' || spec == 'X' ? 16 : 10);
-            if (precision >= 0) {
-                va_end(ap);
+            if (precision >= 0)
                 return -1;
-            }
             if (spec == 'd' || spec == 'i') {
                 if (is_long) {
                     long n = va_arg(ap, long);
@@ -87,11 +94,11 @@ static int printf(const char *format, ...) {
             } while (value);
             int padding = width - length - negative;
             if (!zero)
-                while (padding-- > 0) { virt16_putchar(' '); ++count; }
-            if (negative) { virt16_putchar('-'); ++count; }
+                while (padding-- > 0) __virt16_format_putchar(out, ' ');
+            if (negative) __virt16_format_putchar(out, '-');
             if (zero)
-                while (padding-- > 0) { virt16_putchar('0'); ++count; }
-            while (length > 0) { virt16_putchar(digits[--length]); ++count; }
+                while (padding-- > 0) __virt16_format_putchar(out, '0');
+            while (length > 0) __virt16_format_putchar(out, digits[--length]);
         } else if ((spec == 's' || spec == 'c' || spec == '%') && !is_long &&
                    (precision < 0 || spec == 's')) {
             if (spec == 's') {
@@ -99,10 +106,8 @@ static int printf(const char *format, ...) {
                 if (!text)
                     text = "(null)";
                 while ((precision < 0 || length < precision) && text[length]) {
-                    if (length == 32767) {
-                        va_end(ap);
+                    if (length == 32767)
                         return -1;
-                    }
                     ++length;
                 }
             } else {
@@ -110,17 +115,35 @@ static int printf(const char *format, ...) {
                 length = 1;
             }
             int padding = width - length;
-            while (padding-- > 0) { virt16_putchar(' '); ++count; }
-            for (int i = 0; i < length; ++i) { virt16_putchar(text[i]); ++count; }
+            while (padding-- > 0) __virt16_format_putchar(out, ' ');
+            for (int i = 0; i < length; ++i) __virt16_format_putchar(out, text[i]);
         } else {
-            va_end(ap);
             return -1;
         }
         ++format;
     }
 
+    return out->count > 32767UL ? -1 : (int)out->count;
+}
+
+static int printf(const char *format, ...) {
+    struct __virt16_format_output out = {NULL, 0, 0, 1};
+    va_list ap;
+    va_start(ap, format);
+    int result = __virt16_vformat(&out, format, ap);
     va_end(ap);
-    return count > 32767UL ? -1 : (int)count;
+    return result;
+}
+
+static int snprintf(char *buffer, size_t size, const char *format, ...) {
+    struct __virt16_format_output out = {buffer, size, 0, 0};
+    va_list ap;
+    va_start(ap, format);
+    int result = __virt16_vformat(&out, format, ap);
+    va_end(ap);
+    if (size)
+        buffer[out.count < size ? (size_t)out.count : size - 1] = 0;
+    return result;
 }
 
 #endif
