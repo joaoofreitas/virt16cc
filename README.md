@@ -55,9 +55,12 @@ change the UART hardware interface.
 ### Formatted output
 
 Include `<stdio.h>` to use `printf`, which writes to the console through
-`virt16_putchar` and follows the `VIRT16_CONSOLE_UART` option. It returns the
-number of characters written, or -1 for an unsupported format or a count
-above 32767. Output already written before an error is not undone.
+`virt16_putchar` and follows the `VIRT16_CONSOLE_UART` option, or `snprintf`,
+which writes to a caller-provided buffer. Both return the number of characters
+that would be written, or -1 for an unsupported format or a count above 32767.
+Output already written before an error is not undone. `snprintf` writes at
+most `size - 1` characters and terminates the buffer when `size` is nonzero;
+`snprintf(NULL, 0, ...)` can be used to calculate the required length.
 
 Supported conversions are `%d`, `%i`, `%u`, `%x`, `%X`, `%o`, `%c`, `%s`
 and `%%`. Integer conversions also accept `l` for `long`, a decimal field
@@ -65,6 +68,10 @@ width, and `0` padding (for example `%05ld`). Strings accept a decimal field
 width and precision, such as `%8.3s`. Other flags, dynamic widths, numeric
 precision, other length modifiers and floating-point conversions are not
 supported.
+
+`<ctype.h>` provides the standard character classification functions and
+`tolower`/`toupper`, using ASCII rules without locale support. As in standard
+C, pass `EOF` or a value representable as `unsigned char`.
 
 ### Memory and strings
 
