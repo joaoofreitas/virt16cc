@@ -8,8 +8,17 @@ vm=../virt16vm/src/vm
 TMPDIR="$PWD/$work" ${CXX:-c++} -std=c++17 -O2 -I"$vm" test/virt16/runner.cpp "$vm/virt16.cpp" -o "$work/runner"
 
 assembler="$PWD/../tools/bin/virt16as"
-for source in test/virt16/*.c ../programs/hello_c.c ../programs/long_demo.c ../programs/c_test.c ../programs/fib.c ../programs/cube_c.c ../programs/mandelbrot.c ../programs/pi.c ../programs/printf_demo.c ../programs/strings_demo.c ../programs/text_stats.c ../programs/alloc_demo.c; do
+sh test/virt16/layout.sh "$work"
+for source in test/virt16/*.c ../programs/*.c ../programs/demo/*.c ../programs/tests/*.c; do
     name=$(basename "$source" .c)
+    case "$source" in
+        ../programs/cube.c) name=cube_c ;;
+        ../programs/demo/long.c) name=long_demo ;;
+        ../programs/demo/printf.c) name=printf_demo ;;
+        ../programs/demo/strings.c) name=strings_demo ;;
+        ../programs/demo/text_manipulation.c) name=text_stats ;;
+        ../programs/demo/allocs.c) name=alloc_demo ;;
+    esac
     for target in -mvirt16b -mvirt16b-m; do
         echo "Testing $source ($target)"
         ./chibicc "$target" -Iinclude -o "$work/$name.asm" "$source"
@@ -39,19 +48,20 @@ for source in test/virt16/*.c ../programs/hello_c.c ../programs/long_demo.c ../p
     done
 done
 
-cp -R ../programs/lib "$work/lib"
-for name in test io_test interrupt_test math_test; do
-    echo "Testing ../programs/$name.asm"
-    cp "../programs/$name.asm" "$work/$name.asm"
-    (
-        cd "$work"
-        if ! "$assembler" "$name.asm" >assembly.log 2>&1; then
-            tail -30 assembly.log
-            exit 1
-        fi
-        if grep 'Error' assembly.log; then exit 1; fi
-        ./runner "build/$name.bin" "$name"
-    )
+for source in ../programs/tests/*.asm; do
+    name=$(basename "$source" .asm)
+    case "$name" in
+        instructions) name=test ;;
+        interrupt) name=interrupt_test ;;
+        math) name=math_test ;;
+    esac
+    echo "Testing $source"
+    if ! "$assembler" "$source" -o "$work/build/$name.bin" >"$work/assembly.log" 2>&1; then
+        tail -30 "$work/assembly.log"
+        exit 1
+    fi
+    if grep 'Error' "$work/assembly.log"; then exit 1; fi
+    "$work/runner" "$work/build/$name.bin" "$name"
 done
 
 reject() {

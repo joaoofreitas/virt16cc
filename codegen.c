@@ -24,6 +24,24 @@
 
 #define ARG_REG_MAX 4
 
+enum {
+    DISP_REG, TIME_REG, TPER_REG, TVEC_REG, IVEC_REG, IN_DATA_REG,
+    IN_STATUS_REG, UART_TX_REG, UART_STATUS_REG, CON_REG, FONT_REG, REG_COUNT,
+};
+
+static char *register_names[REG_COUNT] = {
+    "VIRT16_DISP_ADDR", "VIRT16_TIME_ADDR", "VIRT16_TPER_ADDR",
+    "VIRT16_TVEC_ADDR", "VIRT16_IVEC_ADDR", "VIRT16_IN_DATA_ADDR",
+    "VIRT16_IN_STATUS_ADDR", "VIRT16_UART_TX_ADDR", "VIRT16_UART_STATUS_ADDR",
+    "VIRT16_CON_ADDR", "VIRT16_FONT_ADDR",
+};
+
+static struct {
+    int graphics, console, font;
+    int globals_base, stack_top, io_page_base;
+    int regs[REG_COUNT];
+} layout;
+
 static FILE *output_file;
 static int depth;
 static Obj *current_fn;
@@ -865,7 +883,7 @@ static void assign_lvar_offsets(Obj *fn) {
         var->offset = -bottom;
     }
     // Even a single call needs the saved PC and frame pointer.
-    if (bottom + 2 > 0xff00 - data_end)
+    if (bottom + 2 > layout.stack_top - data_end)
         error("stack frame too large: %s", fn->name);
     fn->stack_size = bottom;
 }
@@ -1350,14 +1368,18 @@ static void emit_function(Obj *fn) {
     fputc('\n', output_file);
 }
 
+static bool fixed_placement(Obj *v) {
+    return !strncmp(v->name, "__place_", 8) || !strcmp(v->name, "__virt16_default_font");
+}
+
 static void check_placements(Obj *prog) {
     for (Obj *v = prog; v; v = v->next) {
-        if (v->is_function || !v->is_definition || strncmp(v->name, "__place_", 8))
+        if (v->is_function || !v->is_definition || !fixed_placement(v))
             continue;
         int end = v->offset + v->ty->size;
         if (v->offset < code_words)
             error("fixed placement overlaps code: %s", v->name);
-        if (end > 0xff00 && (v->offset < 0xff00 || v->init_data))
+        if (end > layout.io_page_base && (v->offset < layout.io_page_base || v->init_data))
             error("fixed placement overlaps I/O page: %s", v->name);
         for (Obj *other = prog; other; other = other->next) {
             if (other == v || other->is_function || !other->is_definition)
@@ -1404,6 +1426,61 @@ static void emit_data(Obj *prog) {
     }
 }
 
+static int config_address(char *name, int fallback, int size) {
+    long value = config_macro_value(name, fallback);
+    if (value < 0 || value > 0x10000 - size)
+        error("invalid %s", name);
+    return value;
+}
+
+static bool ranges_overlap(int first, int first_size, int second, int second_size) {
+    return first < second + second_size && second < first + first_size;
+}
+
+static void configure_layout(void) {
+    layout.globals_base = config_address("VIRT16_GLOBALS_BASE", 0x4000, 1);
+    layout.stack_top = config_address("VIRT16_STACK_TOP", 0xff00, 1);
+    layout.io_page_base = config_address("VIRT16_IO_PAGE_BASE", 0xff00, 0);
+    if (layout.stack_top > layout.io_page_base || layout.stack_top < 0x100 ||
+        layout.globals_base > layout.stack_top - 0x100)
+        error("invalid globals or stack layout");
+    layout.graphics = config_address("VIRT16_GRAPHICS_BASE", 0x3000, 1024);
+    layout.console = config_address("VIRT16_CONSOLE_BASE", 0x2900, 256);
+    layout.font = config_address("VIRT16_FONT_BASE", 0x3100, 384);
+    if (layout.graphics + 1024 > layout.io_page_base ||
+        layout.console + 256 > layout.io_page_base ||
+        layout.font + 384 > layout.io_page_base)
+        error("video buffer overlaps I/O page");
+    if (ranges_overlap(layout.console, 256, layout.graphics, 1024) ||
+        ranges_overlap(layout.console, 256, layout.font, 384) ||
+        (ranges_overlap(layout.graphics, 1024, layout.font, 384) &&
+         (layout.graphics != 0x3000 || layout.font != 0x3100)))
+        error("video buffers overlap");
+    for (int i = 0; i < REG_COUNT; i++) {
+        int reg = layout.regs[i] = config_address(register_names[i], 0xff00 + i, 1);
+        if (ranges_overlap(reg, 1, layout.graphics, 1024) ||
+            ranges_overlap(reg, 1, layout.console, 256) ||
+            ranges_overlap(reg, 1, layout.font, 384))
+            error("%s overlaps a video buffer", register_names[i]);
+    }
+}
+
+static int skip_peripherals(int addr, int size, int align) {
+    int bases[] = {layout.graphics, layout.console, layout.font};
+    int sizes[] = {1024, 256, 384};
+    int previous;
+    do {
+        previous = addr;
+        for (int i = 0; i < 3; i++)
+            if (addr < bases[i] + sizes[i] && addr + size > bases[i])
+                addr = align_to(bases[i] + sizes[i], align);
+        for (int i = 0; i < REG_COUNT; i++)
+            if (addr <= layout.regs[i] && addr + size > layout.regs[i])
+                addr = align_to(layout.regs[i] + 1, align);
+    } while (addr != previous);
+    return addr;
+}
+
 void codegen(Obj *prog, FILE *out) {
     output_file = out;
     globals = prog;
@@ -1413,24 +1490,44 @@ void codegen(Obj *prog, FILE *out) {
     if (record_type(entry->ty->return_ty) || entry->ty->is_variadic)
         error("unsupported main signature");
 
-    int addr = 0x4000;
+    configure_layout();
+    int addr = layout.globals_base;
     data_end = addr;
+    int bases[] = {layout.graphics, layout.console, layout.font};
+    int sizes[] = {1024, 256, 384};
+    for (int i = 0; i < 3; i++) {
+        if (bases[i] < layout.stack_top && bases[i] + sizes[i] > layout.stack_top)
+            error("video buffer overlaps stack top");
+        if (bases[i] < layout.stack_top)
+            data_end = MAX(data_end, bases[i] + sizes[i]);
+    }
+    for (int i = 0; i < REG_COUNT; i++)
+        if (layout.regs[i] < layout.stack_top)
+            data_end = MAX(data_end, layout.regs[i] + 1);
     for (Obj *var = prog; var; var = var->next) {
         if (var->is_function || !var->is_definition)
             continue;
         int size = var->ty->size;
-        if (!strncmp(var->name, "__place_", 8)) {
+        if (!strcmp(var->name, "__virt16_default_font")) {
+            var->offset = layout.font;
+        } else if (!strncmp(var->name, "__place_", 8)) {
             char *end;
             long fixed = strtol(var->name + 8, &end, 16);
             if (end - var->name != 12 || strncmp(end, "__", 2) ||
                 fixed < 0 || fixed > 0xffff || size < 0 || size > 0x10000 - fixed)
                 error("invalid fixed placement: %s", var->name);
             var->offset = fixed;
-            if (fixed < 0xff00)
+            if (fixed < layout.stack_top) {
+                if (fixed + size > layout.stack_top)
+                    error("fixed placement overlaps stack top: %s", var->name);
                 data_end = MAX(data_end, fixed + size);
+            }
         } else {
             addr = align_to(addr, var->align ? var->align : 1);
-            if (size < 0 || size > 0xfe00 - addr)
+            if (size < 0 || size > layout.stack_top - 0x100 - addr)
+                error("global data does not fit in memory: %s", var->name);
+            addr = skip_peripherals(addr, size, var->align ? var->align : 1);
+            if (size > layout.stack_top - 0x100 - addr)
                 error("global data does not fit in memory: %s", var->name);
             var->offset = addr;
             addr += size;
@@ -1438,9 +1535,22 @@ void codegen(Obj *prog, FILE *out) {
         }
     }
 
-    // SP grows down from the I/O page. Reset already initializes IO_DISP.
+    // Reset initializes the VM's default video registers.
     println(".main:");
-    println("    LOAD SP, #0xFF00");
+    println("    LOAD SP, #0x%04X", layout.stack_top);
+    if (layout.graphics != 0x3000 || layout.console != 0x2900 || layout.font != 0x3100 ||
+        layout.regs[DISP_REG] != 0xff00 || layout.regs[CON_REG] != 0xff09 ||
+        layout.regs[FONT_REG] != 0xff0a) {
+        println("    LOAD R0, #0x%04X", layout.regs[DISP_REG]);
+        println("    LOAD R1, #0x%04X", layout.graphics);
+        println("    STORE R0, R1");
+        println("    LOAD R0, #0x%04X", layout.regs[CON_REG]);
+        println("    LOAD R1, #0x%04X", layout.console);
+        println("    STORE R0, R1");
+        println("    LOAD R0, #0x%04X", layout.regs[FONT_REG]);
+        println("    LOAD R1, #0x%04X", layout.font);
+        println("    STORE R0, R1");
+    }
     println("    LOAD R0, #0");
     println("    LOAD R1, #0");
     println("    CMP R0, R1");
@@ -1453,8 +1563,11 @@ void codegen(Obj *prog, FILE *out) {
             emit_function(fn);
     }
     emit_runtime_routines();
-    if (code_words > 0x2900)
-        error("code overlaps console: %d words, maximum %d", code_words, 0x2900);
+    int code_limit = MIN(layout.globals_base, MIN(layout.graphics, MIN(layout.console, layout.font)));
+    for (int i = 0; i < REG_COUNT; i++)
+        code_limit = MIN(code_limit, layout.regs[i]);
+    if (code_words > code_limit)
+        error("code overlaps reserved memory: %d words, maximum %d", code_words, code_limit);
     check_placements(prog);
     emit_data(prog);
 }

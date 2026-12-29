@@ -191,7 +191,7 @@ static bool run(virt16 &vm, std::string_view name)
     if (name == "math_test")
         return !vm.is_running() && vm.memory[0x300] == 0xbeef;
     if (name == "test" || name == "io_test" || name == "interrupt_test") {
-        int rows = name == "test" ? 16 : 5;
+        int rows = name == "test" ? 16 : (name == "io_test" ? 6 : 5);
         if (vm.is_running() || (vm.memory[vm.pc] >> 11) != 0x19)
             return false;
         if (name != "interrupt_test" && vm.memory[0x300] != 0xbeef)
@@ -206,8 +206,8 @@ static bool run(virt16 &vm, std::string_view name)
         return false;
     if (name == "interrupt")
         return preserves_context(vm);
-    if (name == "hello_c")
-        return console(vm, 0, "Hello from C!") && console(vm, 1, "fib(10) = 55");
+    if (name == "fibonacci")
+        return console(vm, 0, "fib(10) = 55");
     if (name == "printf_demo")
         return console(vm, 0, "int=-123") && console(vm, 1, "uint=65535") &&
                console(vm, 2, "hex=BEEF") && console(vm, 3, "oct=777") &&

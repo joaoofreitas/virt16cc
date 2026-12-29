@@ -10,11 +10,11 @@ With this checkout at `virt16/virt16cc`, from the Virt16 root:
 make -C virt16cc
 cargo build --manifest-path virt16as/Cargo.toml
 cd programs
-../virt16cc/chibicc c_test.c -o c_test_gen.asm
-../tools/bin/virt16as c_test_gen.asm
+../virt16cc/chibicc tests/c_features.c -o c_features_gen.asm
+../tools/bin/virt16as c_features_gen.asm
 ```
 
-Load `programs/build/c_test_gen.bin` in the VM. Run `make test` from the
+Load `programs/build/c_features_gen.bin` in the VM. Run `make test` from the
 compiler directory to test the compiler and examples on the headless VM.
 
 The compiler defaults to `-mvirt16b`; pass `-mvirt16b-m` to use the math
@@ -22,10 +22,44 @@ extension. This emits hardware operations for 16-bit multiplication, division
 and remainder, and 32-bit multiplication; 32-bit division remains in software.
 Recompile existing programs with the option to use the extension.
 
-This fork targets a freestanding, word-addressed machine. `char`, `short`,
-`int` and pointers are 16 bits; `long` and `long long` are 32 bits.
-Use `#include <virt16.h>` for console and memory-mapped I/O. Build one
-translation unit with `main`; there is no linker, full libc, floating-point or
+Define buffer bases, global/stack addresses and MMIO register addresses before
+including `virt16.h` to override the VM defaults. For example:
+
+```c
+#define VIRT16_GRAPHICS_BASE 0x3900
+#define VIRT16_CONSOLE_BASE  0x3D00
+#define VIRT16_FONT_BASE     0x3E00
+#define VIRT16_GLOBALS_BASE  0x4000
+#define VIRT16_STACK_TOP     0xFF00
+#define VIRT16_IO_PAGE_BASE  0xFF00
+
+#include <virt16.h>
+```
+
+The compiler places the built-in font, reserves the buffers and configured
+MMIO addresses against code and ordinary globals, and initializes the video
+registers before `main` if the layout differs from the VM defaults. The default
+graphics buffer overlaps the default font; choose separate bases to use both
+simultaneously.
+
+Define `VIRT16_NO_DEFAULT_FONT` to supply or load a different
+font. The compiler rejects other overlapping video buffers. Explicit `__place_`
+objects and runtime changes to buffer addresses remain the programmer's responsibility.
+Do not redefine or undefine configuration macros after including the header.
+
+See `virt16.h` for all configurable register addresses. Overriding one requires
+hardware at that address; it does not remap the VM's peripherals.
+
+This fork targets a freestanding, word-addressed machine.
+
+
+Type like `char`, `short`, `int` and pointers are 16 bits;
+`long` and `long long` are 32 bits.
+
+
+Use `#include <virt16.h>` for console and memory-mapped I/O. 
+
+Build one translation unit with `main`; there is no linker, full libc, floating-point or
 atomic support. See [LICENSE](LICENSE) for the upstream license.
 
 ### Console and UART output
@@ -119,10 +153,16 @@ int main(void) {
   and unnamed variadic arguments go on the stack. A record result takes a
   hidden first pointer. R12 is the frame pointer. Use `VIRT16_ISR` for
   interrupt handlers, which save registers and flags and return with `RETI`.
-- Code ends before `0x2900`. Globals start at `0x4000`; a global named
-  `__place_3100__font` instead starts at `0x3100`. The stack grows down from
-  `0xFF00`. The compiler checks individual frames, not total stack use across
-  calls, interrupts or dynamic allocations. VLAs use stack space until return.
+- Code ends before the lowest configured video buffer, MMIO address or globals
+  base. Globals default to `0x4000` and skip reserved areas; `__place_XXXX__name`
+  places a global at a chosen word address. The stack grows down from the
+  configured top (default `0xFF00`), which must not enter the reserved I/O page.
+  The page starts at `VIRT16_IO_PAGE_BASE` (default `0xFF00`); `0x10000`
+  reserves no page. Changing it does not change the VM's hardware.
+  Ordinary globals leave at least 256 words below the stack top. The compiler
+  checks individual frames, not total stack use across calls, interrupts or
+  dynamic allocations.
+  VLAs use stack space until return.
 - This is a freestanding C subset, not a conforming hosted implementation.
   There are no exact 8-bit or 64-bit integer types. Bit-fields are limited
   to one word.

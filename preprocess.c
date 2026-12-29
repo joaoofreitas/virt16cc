@@ -277,7 +277,7 @@ static Token *read_const_expr(Token **rest, Token *tok) {
 }
 
 // Read and evaluate a constant expression.
-static long eval_const_expr(Token **rest, Token *tok) {
+static long eval_const_expr(Token **rest, Token *tok, bool strict) {
   Token *start = tok;
   Token *expr = read_const_expr(rest, tok->next);
   expr = preprocess2(expr);
@@ -291,6 +291,8 @@ static long eval_const_expr(Token **rest, Token *tok) {
   // equivalent to `#if 0` if foo is not defined.
   for (Token *t = expr; t->kind != TK_EOF; t = t->next) {
     if (t->kind == TK_IDENT) {
+      if (strict)
+        error_tok(t, "undefined identifier in configuration");
       Token *next = t->next;
       *t = *new_num_token(0, t);
       t->next = next;
@@ -318,6 +320,14 @@ static long eval_const_expr(Token **rest, Token *tok) {
   if (rest2->kind != TK_EOF)
     error_tok(rest2, "extra token");
   return val;
+}
+
+long config_macro_value(char *name, long fallback) {
+  if (!hashmap_get(&macros, name))
+    return fallback;
+  Token *tok = tokenize(new_file("<configuration>", 0, format("#if %s\n", name)));
+  Token *rest;
+  return eval_const_expr(&rest, tok->next, true);
 }
 
 static CondIncl *push_cond_incl(Token *tok, bool included) {
@@ -910,7 +920,7 @@ static Token *preprocess2(Token *tok) {
     }
 
     if (equal(tok, "if")) {
-      long val = eval_const_expr(&tok, tok);
+      long val = eval_const_expr(&tok, tok, false);
       push_cond_incl(start, val);
       if (!val)
         tok = skip_cond_incl(tok);
@@ -940,7 +950,7 @@ static Token *preprocess2(Token *tok) {
         error_tok(start, "stray #elif");
       cond_incl->ctx = IN_ELIF;
 
-      if (!cond_incl->included && eval_const_expr(&tok, tok))
+      if (!cond_incl->included && eval_const_expr(&tok, tok, false))
         cond_incl->included = true;
       else
         tok = skip_cond_incl(tok);
