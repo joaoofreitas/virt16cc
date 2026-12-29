@@ -103,7 +103,7 @@ static bool run(virt16 &vm, std::string_view name)
         return !vm.is_running() && vm.registers[R0] == 0 &&
                (vm.memory[vm.pc] >> 11) == 0x19 && console(vm, 15, "n=100: 3.151491");
     }
-    if (name == "mandelbrot") {
+    if (name == "mandelbrot" || name == "mandelbrot_fast") {
         std::array<unsigned short, 384> font;
         std::copy_n(vm.memory + 0x3100, font.size(), font.begin());
         auto frame = [&vm, &font](unsigned short base) {
@@ -213,6 +213,14 @@ static bool run(virt16 &vm, std::string_view name)
                console(vm, 2, "hex=BEEF") && console(vm, 3, "oct=777") &&
                console(vm, 4, "long=-123456") && console(vm, 5, "str=     Vir") &&
                console(vm, 6, "char=A %");
+    if (name == "strings_demo")
+        return console(vm, 0, "HELLO WORLD") && console(vm, 1, "len=11") &&
+               console(vm, 2, "found=WORLD");
+    if (name == "text_stats")
+        return console(vm, 0, "letters=2") && console(vm, 1, "digits=1") &&
+               console(vm, 2, "spaces=1") && console(vm, 3, "punct=1");
+    if (name == "alloc_demo")
+        return console(vm, 0, "vals=10,50") && console(vm, 1, "zero=0");
     if (name == "long_demo")
         return console(vm, 0, "1000*200=200000") && console(vm, 1, "30k+40k=70000") &&
                console(vm, 2, "0-1=-1") && console(vm, 3, "neg<0 OK") &&
