@@ -348,9 +348,10 @@ static void gen_call(Node *node) {
         pop(argregs[i]);
     if (first)
         address(node->ret_buffer, 0);
-    if (direct) {
-        Obj *def = definition(fn->name);
-        if (!def || def->is_interrupt)
+    if (direct)
+    {
+        Obj* def = definition(fn->name);
+        if ((def && def->is_interrupt) || fn->is_interrupt)
             error_tok(node->tok, "not a callable function: %s", fn->name);
         println("    CALL .cc_%s", fn->name);
     } else {
