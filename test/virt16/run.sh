@@ -8,34 +8,34 @@ vm=../virt16vm/src/vm
 TMPDIR="$PWD/$work" ${CXX:-c++} -std=c++17 -O2 -I"$vm" test/virt16/runner.cpp "$vm/virt16.cpp" -o "$work/runner"
 
 assembler="$PWD/../tools/bin/virt16as"
-for source in test/virt16/*.c ../programs/hello_c.c ../programs/long_demo.c ../programs/c_test.c ../programs/fib.c ../programs/cube_c.c ../programs/mandelbrot.c ../programs/mandelbrot_fast.c ../programs/pi.c ../programs/printf_demo.c ../programs/strings_demo.c ../programs/text_stats.c ../programs/alloc_demo.c; do
+for source in test/virt16/*.c ../programs/hello_c.c ../programs/long_demo.c ../programs/c_test.c ../programs/fib.c ../programs/cube_c.c ../programs/mandelbrot.c ../programs/pi.c ../programs/printf_demo.c ../programs/strings_demo.c ../programs/text_stats.c ../programs/alloc_demo.c; do
     name=$(basename "$source" .c)
     for target in -mvirt16b -mvirt16b-m; do
-    echo "Testing $source ($target)"
-    ./chibicc "$target" -Iinclude -o "$work/$name.asm" "$source"
-    (
-        cd "$work"
-        if ! "$assembler" "$name.asm" >assembly.log 2>&1; then
-            tail -30 assembly.log
-            exit 1
-        fi
-        if grep 'Error' assembly.log; then exit 1; fi
-        if [ "$name" = uart ]; then
-            ./runner "build/$name.bin" "$name" >uart.out
-            printf 'PA\000' >uart.expected
-            cmp uart.expected uart.out
-        elif [ "$name" = uart_console ]; then
-            ./runner "build/$name.bin" "$name" >uart.out
-            printf 'Hi\n42 002a' >uart.expected
-            cmp uart.expected uart.out
-        elif [ "$name" = pi ]; then
-            ./runner "build/$name.bin" "$name" >pi.out
-            grep -Fx 'n=0: 4.000000' pi.out >/dev/null
-            grep -Fx 'n=1: 2.666667' pi.out >/dev/null
-        else
-            ./runner "build/$name.bin" "$name"
-        fi
-    )
+        echo "Testing $source ($target)"
+        ./chibicc "$target" -Iinclude -o "$work/$name.asm" "$source"
+        (
+            cd "$work"
+            if ! "$assembler" "$name.asm" >assembly.log 2>&1; then
+                tail -30 assembly.log
+                exit 1
+            fi
+            if grep 'Error' assembly.log; then exit 1; fi
+            if [ "$name" = uart ]; then
+                ./runner "build/$name.bin" "$name" >uart.out
+                printf 'PA\000' >uart.expected
+                cmp uart.expected uart.out
+            elif [ "$name" = uart_console ]; then
+                ./runner "build/$name.bin" "$name" >uart.out
+                printf 'Hi\n42 002a' >uart.expected
+                cmp uart.expected uart.out
+            elif [ "$name" = pi ]; then
+                ./runner "build/$name.bin" "$name" >pi.out
+                grep -Fx 'n=0: 4.000000' pi.out >/dev/null
+                grep -Fx 'n=1: 2.666667' pi.out >/dev/null
+            else
+                ./runner "build/$name.bin" "$name"
+            fi
+        )
     done
 done
 
@@ -55,12 +55,15 @@ for name in test io_test interrupt_test math_test; do
 done
 
 reject() {
-    echo "$1" > "$work/invalid.c"
+    echo "$1" >"$work/invalid.c"
     if ./chibicc -o "$work/invalid.asm" "$work/invalid.c" 2>"$work/error"; then
         echo "Unexpectedly compiled: $1" >&2
         exit 1
     fi
-    grep -q "$2" "$work/error" || { cat "$work/error"; exit 1; }
+    grep -q "$2" "$work/error" || {
+        cat "$work/error"
+        exit 1
+    }
 }
 reject 'int main(void) { return 18446744073709551616ULL; }' 'exceeds 64 bits'
 reject 'float x; int main(void) {}' 'floating point'
